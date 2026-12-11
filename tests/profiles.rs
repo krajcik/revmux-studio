@@ -185,3 +185,32 @@ fn cli_reports_custom_stage_lens_and_tasks_directory() {
     c.save("focused", &p).unwrap();
     assert_eq!(focused(&target).agents[0].lenses, vec!["local"]);
 }
+
+#[test]
+fn global_load_ignores_process_project() {
+    const FIXTURE: &str = "REVMUX_MAC_TEST_GLOBAL_USER";
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let catalog = Target {
+            cli: "/opt/homebrew/bin/revmux".into(),
+            config_dir: dir.into(),
+            project: None,
+        }
+        .load()
+        .unwrap();
+        assert_eq!(catalog.default_profile, "focused");
+        assert_eq!(catalog.default_source, "user");
+        return;
+    }
+    let (_tmp, target) = setup();
+    fs::write(target.config_dir.join("config"), "profile = focused\n").unwrap();
+    let cwd = target.project.unwrap();
+    fs::create_dir(cwd.join(".revmux")).unwrap();
+    fs::write(cwd.join(".revmux/config"), "profile = expert\n").unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "global_load_ignores_process_project"])
+        .env(FIXTURE, target.config_dir)
+        .current_dir(cwd)
+        .status()
+        .unwrap();
+    assert!(result.success());
+}

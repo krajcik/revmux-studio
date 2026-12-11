@@ -244,6 +244,14 @@ impl Target {
                 return Err(CHANGED.into());
             }
         }
+        let lenses = items(&config["lenses"])?
+            .iter()
+            .map(|v| {
+                let name = string(&v["name"])?;
+                safe_name(&name)?;
+                Ok(name)
+            })
+            .collect::<Res<_>>()?;
         let knob = items(&config["knobs"])?
             .iter()
             .find(|v| v["name"] == "profile")
@@ -252,10 +260,7 @@ impl Target {
             profiles,
             executors: strings(&config["vocabulary"]["executors"])?,
             efforts: strings(&config["vocabulary"]["efforts"])?,
-            lenses: items(&config["lenses"])?
-                .iter()
-                .map(|v| string(&v["name"]))
-                .collect::<Res<_>>()?,
+            lenses,
             default_profile: string(&knob["value"])?,
             default_source: string(&knob["source"])?,
             tasks_dir: PathBuf::from(string(&config["paths"]["tasks_dir"])?),
@@ -431,7 +436,7 @@ impl Catalog {
         Ok(())
     }
     // Mirror only settings that affect profile resolution. Never traverse the task archive.
-    fn check(&self, candidate: &Profile, h: &Y, chosen: &str) -> Res<()> {
+    fn check(&self, candidate: &Profile, h: &Y, default_config: Option<&[u8]>) -> Res<()> {
         let tmp = tempfile::tempdir().map_err(|_| IO)?;
         let cwd = tmp.path().join("project");
         fs::create_dir(&cwd).map_err(|_| IO)?;
@@ -439,8 +444,14 @@ impl Catalog {
         let project = cwd.join(".revmux");
         let roots = self.target.roots();
         let layers = [&user, &project];
+        let chosen = candidate.name.as_str();
         for (i, root) in roots.iter().enumerate() {
-            let config = self.configs[i].as_deref().unwrap_or_default();
+            let config = if i + 1 == roots.len() {
+                default_config.or(self.configs[i].as_deref())
+            } else {
+                self.configs[i].as_deref()
+            }
+            .unwrap_or_default();
             let profiles = std::str::from_utf8(config)
                 .map_err(|_| FORMAT)?
                 .lines()
@@ -473,16 +484,18 @@ impl Catalog {
             }
         }
         let layer = layers[roots.len() - 1];
-        put(
-            layer,
-            Path::new("config"),
-            &choose(&fs::read(layer.join("config")).map_err(|_| IO)?, chosen)?,
-        )?;
-        put(
-            layer,
-            Path::new(&format!("prompts/profiles/{}.md", candidate.name)),
-            &encode(h)?,
-        )?;
+        if default_config.is_none() {
+            put(
+                layer,
+                Path::new("config"),
+                &choose(&fs::read(layer.join("config")).map_err(|_| IO)?, chosen)?,
+            )?;
+            put(
+                layer,
+                Path::new(&format!("prompts/profiles/{}.md", candidate.name)),
+                &encode(h)?,
+            )?;
+        }
         let target = Target {
             cli: self.target.cli.clone(),
             config_dir: user,
@@ -520,7 +533,7 @@ impl Catalog {
             .ok_or(FORMAT)?;
         let d = self.documents.get(original).ok_or(FORMAT)?;
         let h = edit_header(old, edited, d.header.clone())?;
-        self.check(edited, &h, &edited.name)?;
+        self.check(edited, &h, None)?;
         let mut f = open(&d.path)?.ok_or(CHANGED)?;
         if stamp(&f)? != d.version {
             return Err(CHANGED.into());
@@ -551,10 +564,10 @@ impl Catalog {
             .iter()
             .find(|v| v.name == name)
             .ok_or("Такого профиля нет.")?;
-        self.check(profile, &self.documents[name].header, name)?;
         let dest = self.target.roots().last().ok_or(IO)?.join("config");
         let expected = self.configs.last().ok_or(IO)?.as_deref();
         let new = choose(expected.unwrap_or_default(), name)?;
+        self.check(profile, &self.documents[name].header, Some(&new))?;
         self.unchanged()?;
         storage::publish(&dest, &new, expected, open(&dest)?.as_ref())
     }
