@@ -27,6 +27,7 @@ pub enum State {
     Running,
     Complete,
     Degraded,
+    Canceled,
     Interrupted,
     #[default]
     Unknown,
@@ -511,7 +512,7 @@ impl Cached {
         }
         self.seen_live |= active == Some(true);
         self.run.state = if self.canceled {
-            State::Interrupted
+            State::Canceled
         } else if self.finished && self.degraded {
             State::Degraded
         } else if self.finished && !failed {
@@ -587,6 +588,8 @@ impl Cached {
         self.run.agents.get_mut(pos)
     }
     fn event(&mut self, v: &Value) {
+        const WORKING: &str = "Работает";
+        const ANSWERING: &str = "Готовит ответ";
         let at = timestamp(v, "at");
         if self.run.started.is_empty() {
             self.run.started = at.into();
@@ -595,7 +598,8 @@ impl Cached {
             self.run.updated = at.into();
         }
         let name = field(v, "agent");
-        let label = match field(v, "kind") {
+        let kind = field(v, "kind");
+        let label = match kind {
             "resolved" => {
                 let launch = &v["launch"];
                 self.run.profile = field(&launch["profile"], "name").into();
@@ -622,8 +626,9 @@ impl Cached {
                 "Ошибка"
             }
             "agent_retried" => "Повтор",
-            "agent_progress" if field(v, "text") == "answering" => "Готовит ответ",
-            "agent_progress" => "Работает",
+            "agent_progress" if name.is_empty() => return,
+            "agent_progress" if field(v, "text") == "answering" => ANSWERING,
+            "agent_progress" => WORKING,
             "agent_state" if field(v, "text").starts_with("idle timeout:") => {
                 "Настроен таймер ожидания"
             }
@@ -632,10 +637,15 @@ impl Cached {
             _ => return,
         };
         if let Some(agent) = self.agent(name) {
+            // Log only the start of a progress burst, even when agents interleave.
+            if kind == "agent_progress" && matches!(agent.status.as_str(), WORKING | ANSWERING) {
+                label.clone_into(&mut agent.status);
+                return;
+            }
             agent.status = label.into();
             agent.detail = at.into();
         }
-        let subject = if field(v, "kind") == "stage" {
+        let subject = if kind == "stage" {
             &self.run.stage
         } else {
             name
@@ -682,6 +692,30 @@ mod tests {
         assert_eq!(c.run.state, State::Degraded);
     }
     #[test]
+    fn progress_keeps_stage_and_outcomes_in_the_log() {
+        use serde_json::json;
+        let mut c = Cached::new(PathBuf::new());
+        c.event(&json!({"kind":"stage","stage":"find"}));
+        c.event(&json!({"kind":"agent_done","agent":"success"}));
+        c.event(&json!({"kind":"agent_degraded","agent":"failed"}));
+        for i in 0..100 {
+            let at = format!("2026-12-01T00:00:00.{i:02}Z");
+            c.event(&json!({"kind":"agent_progress","agent":"a","at":at}));
+            let text = if i % 2 == 0 { "private" } else { "answering" };
+            c.event(&json!({"kind":"agent_progress","agent":"b","at":at,"text":text}));
+        }
+        assert_eq!(c.run.events.len(), 5);
+        assert!(c.run.events[0].ends_with("find Стадия"));
+        assert!(c.run.events[1].ends_with("success Завершён"));
+        assert!(c.run.events[2].ends_with("failed Ошибка"));
+        assert_eq!(c.run.updated, "2026-12-01T00:00:00.99Z");
+        assert_eq!(c.run.agents[3].status, "Готовит ответ");
+        assert_eq!(c.run.agents[3].detail, "2026-12-01T00:00:00.00Z");
+        c.event(&json!({"kind":"agent_retried","agent":"a"}));
+        c.event(&json!({"kind":"agent_progress","agent":"a"}));
+        assert_eq!(c.run.events.len(), 7);
+    }
+    #[test]
     fn cancellation_overrides_agent_error() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = Cached::new(tmp.path().to_owned());
@@ -691,7 +725,7 @@ mod tests {
         )
         .unwrap();
         c.refresh(Some(false), &mut vec![]);
-        assert_eq!(c.run.state, State::Interrupted);
+        assert_eq!(c.run.state, State::Canceled);
         assert!(c.run.events.last().unwrap().ends_with("Запуск отменён"));
     }
     #[test]
