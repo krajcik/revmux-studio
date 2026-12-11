@@ -29,6 +29,8 @@ enum Action {
     RemoveAgent(usize),
     Lenses(usize),
     AllAgents,
+    Inherit(usize),
+    ShowAll,
     Expand(usize),
     Run(usize),
     Archive,
@@ -108,7 +110,11 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _: &NSTimer) {
             self.with_session(|s| {
-                if !s.show_runs { s.editor.indicate(); }
+                if s.editor.finish(self.mtm()) {
+                    if let Some(root)=s.editor.project_archive(){s.runs.add_root(root);}
+                    if !s.show_runs{s.draw(self);}
+                }
+                if !s.show_runs && !s.editor.busy() { s.editor.indicate(); }
                 if s.runs.update() {
                     if s.show_runs { s.capture(); s.draw(self); }
                     else { s.refresh_count(); }
@@ -140,6 +146,15 @@ impl Delegate {
     fn can_close(&self) -> bool {
         let mut ok = false;
         self.with_session(|s| {
+            if s.editor.busy() && s.editor.draft.is_some() {
+                alert(
+                    self.mtm(),
+                    "Идёт проверка профиля",
+                    "Дождитесь результата перед закрытием.",
+                )
+                .runModal();
+                return;
+            }
             s.capture();
             ok = s.editor.confirm_discard(self.mtm());
             if ok {
@@ -262,12 +277,12 @@ impl Session {
             if arg == "--config-dir"
                 && let Some(dir) = args.next()
             {
-                target.config_dir = dir.into();
+                target.config_dir = std::path::absolute(&dir).unwrap_or_else(|_| dir.into());
             }
             if arg == "--tasks-dir"
                 && let Some(dir) = args.next()
             {
-                roots.push(dir.into());
+                roots.push(std::path::absolute(&dir).unwrap_or_else(|_| dir.into()));
             }
         }
         let editor = Editor::new(target);
@@ -325,9 +340,10 @@ impl Session {
                     d.mtm(),
                     "Выберите каталог задач RevMux, например .revmux/tasks",
                 ) {
-                    self.runs.add_root(path);
+                    self.runs.focus_archive(path);
                 }
             }
+            Action::ShowAll => self.runs.show_all(),
             Action::Reveal => self.runs.reveal(),
             Action::Artifact(file) => {
                 if !self.runs.open(file) {
@@ -345,11 +361,6 @@ impl Session {
                 }
                 if old.as_ref() != self.editor.draft.as_ref().map(|p| &p.name) {
                     self.offsets[0].1 = 0.;
-                }
-                if matches!(action, Action::Project | Action::Reload)
-                    && let Some(root) = self.editor.project_archive()
-                {
-                    self.runs.add_root(root);
                 }
             }
         }
@@ -399,6 +410,17 @@ impl Session {
         } else {
             self.editor.draw(parent, d, w, h)
         };
+        if !self.show_runs && self.editor.busy() {
+            for view in [&**parent, &*side, &*detail] {
+                for item in view.subviews() {
+                    if let Some(control) = item.downcast_ref::<NSControl>()
+                        && item.downcast_ref::<NSSegmentedControl>().is_none()
+                    {
+                        control.setEnabled(false);
+                    }
+                }
+            }
+        }
         let (sy, dy) = self.offsets[self.show_runs as usize];
         side.scrollPoint(NSPoint::new(0., sy));
         detail.scrollPoint(NSPoint::new(0., dy));

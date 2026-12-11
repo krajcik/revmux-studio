@@ -47,6 +47,7 @@ pub struct Monitor {
     rounds: HashMap<PathBuf, Cached>,
     roots: Vec<PathBuf>,
     listed: Option<Instant>,
+    archive_warnings: Vec<String>,
 }
 
 use serde_json::Value;
@@ -256,6 +257,9 @@ impl Monitor {
                 self.rounds
                     .retain(|dir, c| c.seen_live || dirs.contains(dir));
             }
+            self.archive_warnings = warnings[archive_warnings..].to_vec();
+        } else {
+            warnings.extend_from_slice(&self.archive_warnings);
         }
         dirs.extend(
             self.rounds
@@ -649,7 +653,11 @@ impl Cached {
                 return;
             }
             agent.status = label.into();
-            agent.detail = at.into();
+            agent.detail = if kind == "agent_degraded" {
+                failure_reason(field(v, "text")).into()
+            } else {
+                at.into()
+            };
         }
         let subject = if kind == "stage" {
             &self.run.stage
@@ -662,6 +670,25 @@ impl Cached {
         }
     }
 }
+// Raw CLI messages can include credentials, commands and repository contents.
+fn failure_reason(message: &str) -> &'static str {
+    if message.contains("executable file not found") {
+        "Исполнитель не найден"
+    } else if message.contains("returned no findings object") {
+        "Ответ без результата"
+    } else if message.contains("timeout") || message.contains("timed out") {
+        "Истекло время ожидания"
+    } else if message.contains("rate limit") || message.contains("429") {
+        "Лимит запросов"
+    } else if message.contains("permission denied") {
+        "Нет доступа"
+    } else if message.contains("exit status") {
+        "Исполнитель завершился с ошибкой"
+    } else {
+        "Подробности в журнале"
+    }
+}
+
 fn lenses(v: &Value) -> Vec<String> {
     items(&v["lenses"])
         .filter_map(Value::as_str)
@@ -733,6 +760,28 @@ mod tests {
         c.refresh(Some(false), &mut vec![]);
         assert_eq!(c.run.state, State::Canceled);
         assert!(c.run.events.last().unwrap().ends_with("Запуск отменён"));
+    }
+    #[test]
+    fn archive_warning_survives_intermediate_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invalid = tmp.path().join("not-a-directory");
+        fs::write(&invalid, b"").unwrap();
+        let roots = [invalid];
+        let mut monitor = Monitor::default();
+        let first = monitor.scan(&roots);
+        assert!(!first.warnings.is_empty());
+        assert_eq!(monitor.scan(&roots).warnings, first.warnings);
+    }
+    #[test]
+    fn errors_never_repeat_cli_text() {
+        assert_eq!(
+            failure_reason("private prompt: executable file not found"),
+            "Исполнитель не найден"
+        );
+        assert_eq!(
+            failure_reason("private prompt: unknown error"),
+            "Подробности в журнале"
+        );
     }
     #[test]
     fn history_follows_selected_roots() {

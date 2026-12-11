@@ -3,7 +3,16 @@ use objc2::MainThreadOnly;
 use objc2_app_kit::*;
 use objc2_foundation::{MainThreadMarker, NSRect, NSString, ns_string};
 use revmux_mac::profiles::{Agent, Catalog, Profile, Runner, Target};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    thread::{self, JoinHandle},
+};
+
+struct Loaded {
+    catalog: Catalog,
+    name: String,
+    note: &'static str,
+}
 
 const INHERIT: &str = "По профилю";
 const AUTO: &str = "Авто";
@@ -11,6 +20,7 @@ const ROW: f64 = 55.;
 
 pub struct Editor {
     target: Target,
+    job: Option<JoinHandle<Result<Loaded, String>>>,
     catalog: Result<Catalog, String>,
     pub draft: Option<Profile>,
     form: Option<Form>,
@@ -50,6 +60,11 @@ fn models(c: &Catalog, executor: &str) -> Vec<String> {
             }
         }
     }
+    for r in &c.built_in_models {
+        if r.executor == executor && !names.contains(&r.model) {
+            names.push(r.model.clone());
+        }
+    }
     names
 }
 
@@ -63,7 +78,7 @@ impl Assignment {
         Some(Runner {
             executor,
             model: self.model.stringValue().to_string().trim().to_owned(),
-            effort: if effort == AUTO {
+            effort: if effort == AUTO || effort == INHERIT {
                 String::new()
             } else {
                 effort
@@ -116,11 +131,12 @@ impl Assignment {
         model.setEnabled(runner.is_some());
         model.setAccessibilityLabel(Some(&NSString::from_str(&format!("{name}, модель"))));
         parent.addSubview(&model);
-        let mut efforts = vec![AUTO.to_string()];
+        let implicit = if index == 0 { AUTO } else { INHERIT };
+        let mut efforts = vec![implicit.to_string()];
         efforts.extend(catalog.efforts.iter().cloned());
         let level = runner
             .filter(|r| !r.effort.is_empty())
-            .map_or(AUTO, |r| &r.effort);
+            .map_or(implicit, |r| &r.effort);
         let effort = popup(
             parent,
             rect(x + w - 106., y, 106., 27.),
@@ -140,26 +156,18 @@ impl Assignment {
 
 impl Editor {
     pub fn new(target: Target) -> Self {
-        let catalog = target.load();
-        let draft = catalog
-            .as_ref()
-            .ok()
-            .and_then(|c| {
-                c.profiles
-                    .iter()
-                    .find(|p| p.name == c.default_profile)
-                    .or_else(|| c.profiles.first())
-            })
-            .cloned();
-        Self {
+        let mut editor = Self {
             target,
-            catalog,
-            draft,
+            job: None,
+            catalog: Err(String::new()),
+            draft: None,
             form: None,
             expanded: None,
             advanced: false,
             note: String::new(),
-        }
+        };
+        editor.begin(String::new(), "", || Ok(()));
+        editor
     }
 
     pub fn project_archive(&self) -> Option<PathBuf> {
@@ -239,6 +247,7 @@ impl Editor {
             };
             label.setStringValue(&NSString::from_str(&role_model(
                 runner.unwrap_or(&p.runner),
+                &p.runner,
             )));
         }
     }
@@ -275,17 +284,83 @@ impl Editor {
         format!("Не сохранено · {}", parts.join(", "))
     }
 
-    fn load(&mut self, name: &str, note: &str) {
-        *self = Self::new(self.target.clone());
-        if let Ok(c) = &self.catalog
-            && let Some(p) = c.profiles.iter().find(|p| p.name == name)
-        {
-            self.draft = Some(p.clone());
-            self.note = note.to_string();
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn begin(
+        &mut self,
+        name: String,
+        note: &'static str,
+        change: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        let target = self.target.clone();
+        self.job = Some(thread::spawn(move || {
+            change()?;
+            let catalog = target.load().map_err(|e| {
+                if note.is_empty() {
+                    e
+                } else {
+                    format!("{note}. Не удалось перечитать настройки. {e}")
+                }
+            })?;
+            Ok(Loaded {
+                catalog,
+                name,
+                note,
+            })
+        }));
+    }
+
+    pub fn finish(&mut self, mtm: MainThreadMarker) -> bool {
+        if !self.job.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
         }
+        self.form = None;
+        let result = self
+            .job
+            .take()
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| Err("Ошибка фонового чтения настроек.".into()));
+        match result {
+            Ok(Loaded {
+                catalog,
+                name,
+                note,
+            }) => {
+                let previous = self.draft.as_ref().map(|p| &p.name);
+                let chosen = catalog
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == name)
+                    .or_else(|| {
+                        catalog
+                            .profiles
+                            .iter()
+                            .find(|p| p.name == catalog.default_profile)
+                    })
+                    .or_else(|| catalog.profiles.first());
+                if previous != chosen.map(|p| &p.name) {
+                    self.advanced = false;
+                }
+                self.expanded = None;
+                self.draft = chosen.cloned();
+                self.catalog = Ok(catalog);
+                self.note = note.into();
+            }
+            Err(e) if self.catalog.is_err() => self.catalog = Err(e),
+            Err(e) => {
+                alert(mtm, "Проверьте настройки", &e).runModal();
+            }
+        }
+        true
     }
 
     pub fn act(&mut self, mtm: MainThreadMarker, action: Action) -> Result<(), String> {
+        if self.busy() {
+            return Ok(());
+        }
         self.note.clear();
         if matches!(
             action,
@@ -306,7 +381,7 @@ impl Editor {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             match action {
-                Action::Reload => self.load(&name, "Настройки перечитаны"),
+                Action::Reload => self.begin(name, "", || Ok(())),
                 Action::Project => {
                     if let Some(path) = choose_dir(
                         mtm,
@@ -343,8 +418,18 @@ impl Editor {
                 self.expanded = None;
             }
             Action::Expand(idx) => self.expanded = (self.expanded != Some(idx)).then_some(idx),
+            Action::Inherit(idx) => match idx {
+                1 => p.synthesis = None,
+                2 => p.verify = None,
+                i if i >= 3 => {
+                    if let Some(a) = p.agents.get_mut(i - 3) {
+                        a.runner = None;
+                    }
+                }
+                _ => {}
+            },
             Action::ChangeRunner(idx) => {
-                let effort = p.runner.effort.clone();
+                let base = p.runner.clone();
                 let runner = match idx {
                     0 => Some(&mut p.runner),
                     1 => p.synthesis.as_mut(),
@@ -361,13 +446,14 @@ impl Editor {
                 if let Some(r) = runner
                     && previous.is_none_or(|v| v.original != r.executor)
                 {
-                    r.model = models(c, &r.executor)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default();
-                    if idx != 0 && r.effort.is_empty() {
-                        r.effort = effort;
-                    }
+                    r.model = if r.executor == base.executor && idx != 0 {
+                        base.model
+                    } else {
+                        models(c, &r.executor)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default()
+                    };
                 }
             }
             Action::AddAgent => {
@@ -438,24 +524,35 @@ impl Editor {
                     if copy.name == name {
                         return Err("Укажите другое имя.".into());
                     }
-                    c.save(&name, &copy)?;
-                    self.load(&copy.name, "Копия создана");
+                    let catalog = c.clone();
+                    self.begin(copy.name.clone(), "Копия создана", move || {
+                        catalog.save(&name, &copy)
+                    });
                 }
             }
             Action::Default => {
                 if dirty {
                     return Err("Сначала сохраните изменения в профиле.".into());
                 }
-                c.set_default(&name)?;
-                self.load(&name, "Профиль выбран по умолчанию");
+                let catalog = c.clone();
+                self.begin(
+                    name.clone(),
+                    "Профиль выбран по умолчанию",
+                    move || catalog.set_default(&name),
+                );
             }
             Action::Save => {
                 if !dirty {
                     self.note = "Изменений нет".into();
                     return Ok(());
                 }
-                c.save(&name, p)?;
-                self.load(&name, "Сохранено и проверено в RevMux");
+                let catalog = c.clone();
+                let profile = p.clone();
+                self.begin(
+                    name.clone(),
+                    "Сохранено и проверено в RevMux",
+                    move || catalog.save(&name, &profile),
+                );
             }
             _ => {}
         }
@@ -514,7 +611,10 @@ fn group(parent: &NSView, frame: NSRect) {
     );
 }
 
-fn role_model(r: &Runner) -> String {
+fn role_model(r: &Runner, base: &Runner) -> String {
+    if r.executor == base.executor && r.model.is_empty() && !base.model.is_empty() {
+        return format!("{}  ·  {}", base.executor, base.model);
+    }
     if r.model.is_empty() {
         r.executor.clone()
     } else {
@@ -585,6 +685,10 @@ impl Editor {
         let width = w - SIDE - 1.;
         let (Ok(c), Some(p)) = (&self.catalog, &self.draft) else {
             let pane = scroll(root, rect(SIDE + 1., 0., width, h), 210.);
+            if self.busy() {
+                hint(&pane, rect(32., 40., width - 60., 22.), "Загружаю профили…");
+                return (side, pane);
+            }
             text(
                 &pane,
                 rect(30., 38., width - 60., 30.),
@@ -709,6 +813,9 @@ impl Editor {
         let width = pane.bounds().size.width;
         let panel = width - 60.;
         let controls = panel - 32.;
+        if self.busy() {
+            status.setStringValue(ns_string!("Проверяю настройки…"));
+        }
         let mut form = Form {
             base: {
                 group(&pane, rect(30., 6., panel, 79.));
@@ -839,11 +946,21 @@ impl Editor {
             }
             let expanded = self.expanded == Some(idx);
             let row_h = if agent.is_some() { ROW } else { 46. };
-            let label = role_model(r.unwrap_or(&p.runner));
+            let label = role_model(r.unwrap_or(&p.runner), &p.runner);
             let summary = if let Some(a) = agent {
                 let lenses = a.lenses.join(", ");
-                text(&pane, rect(48., y + 8., panel * 0.47, 21.), name, 14., true);
-                hint(&pane, rect(48., y + 29., panel * 0.47, 18.), &lenses);
+                text(
+                    &pane,
+                    rect(48., y + 8., (width - 142.) * 0.46, 21.),
+                    name,
+                    14.,
+                    true,
+                );
+                hint(
+                    &pane,
+                    rect(48., y + 29., (width - 142.) * 0.46, 18.),
+                    &lenses,
+                );
                 format!("{name} · {lenses} · {label}")
             } else {
                 text(
@@ -858,9 +975,9 @@ impl Editor {
             let value = text(
                 &pane,
                 rect(
-                    width - panel * 0.48 - 78.,
+                    width - (width - 142.) * 0.54 - 78.,
                     y + row_h / 2. - 19.,
-                    panel * 0.48,
+                    (width - 142.) * 0.54,
                     20.,
                 ),
                 &label,
@@ -870,15 +987,15 @@ impl Editor {
             value.setAlignment(NSTextAlignment::Right);
             let detail = match r {
                 None => "Из профиля",
-                Some(r) if r.effort.is_empty() => "Своё назначение",
+                Some(r) if r.effort.is_empty() => "Усилие из профиля",
                 Some(r) => r.effort.as_str(),
             };
             hint(
                 &pane,
                 rect(
-                    width - panel * 0.48 - 78.,
+                    width - (width - 142.) * 0.54 - 78.,
                     y + row_h / 2. + 2.,
-                    panel * 0.48,
+                    (width - 142.) * 0.54,
                     18.,
                 ),
                 detail,
@@ -925,6 +1042,18 @@ impl Editor {
                     .setEnabled(p.agents.len() > 1);
                     y += 42.;
                 }
+                let reset = if r.is_some() { 118. } else { 0. };
+                if r.is_some() {
+                    d.button(
+                        &pane,
+                        rect(width - 157., y + 5., 113., 30.),
+                        "Из профиля",
+                        Action::Inherit(idx),
+                    )
+                    .setToolTip(Some(&NSString::from_str(&format!(
+                        "Вернуть назначение профиля для {name}"
+                    ))));
+                }
                 form.extra = Some(Assignment::draw(
                     &pane,
                     d,
@@ -932,7 +1061,7 @@ impl Editor {
                     idx,
                     name,
                     r,
-                    rect(46., y + 6., controls, 28.),
+                    rect(46., y + 6., controls - reset, 28.),
                 ));
                 y = top + extra_height;
             }

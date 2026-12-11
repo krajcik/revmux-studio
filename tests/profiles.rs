@@ -253,3 +253,52 @@ fn global_load_ignores_process_project() {
         .unwrap();
     assert!(result.success());
 }
+
+#[test]
+fn partial_override_keeps_inheriting_model_and_effort() {
+    let (_tmp, target) = setup();
+    let catalog = target.load().unwrap();
+    assert!(
+        catalog
+            .built_in_models
+            .iter()
+            .any(|r| r.executor == "claude")
+    );
+    let mut p = focused(&target);
+    p.name = "partial".into();
+    let mut explicit = p.runner.clone();
+    explicit.effort.clear();
+    explicit.model.clear();
+    p.agents[0].runner = Some(explicit.clone());
+    p.synthesis = Some(explicit.clone());
+    catalog.save("focused", &p).unwrap();
+    let next = target.load().unwrap();
+    let mut p = next
+        .profiles
+        .iter()
+        .find(|p| p.name == "partial")
+        .unwrap()
+        .clone();
+    assert_eq!(p.agents[0].runner.as_ref(), Some(&explicit));
+    p.runner.effort = "medium".into();
+    p.runner.model = "different".into();
+    next.save("partial", &p).unwrap();
+    let saved = target.load().unwrap();
+    assert!(saved.profiles.contains(&p));
+    let out = std::process::Command::new(&target.cli)
+        .current_dir(target.project.as_ref().unwrap())
+        .arg("--config-dir")
+        .arg(&target.config_dir)
+        .arg("config")
+        .output()
+        .unwrap();
+    let cli: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let resolved = cli["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "partial")
+        .unwrap();
+    assert_eq!(resolved["roster"][0]["model"], "different");
+    assert_eq!(resolved["roster"][0]["effort"], "medium");
+}

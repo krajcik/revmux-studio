@@ -4,8 +4,8 @@ cd "$(dirname "$0")"
 
 mode=${1:-release}
 case "$mode" in
-  debug) cargo build --locked ;;
-  release) cargo build --locked --release ;;
+  debug) cargo build --target-dir target --locked ;;
+  release) cargo build --target-dir target --locked --release ;;
   *) echo "usage: $0 [debug|release]" >&2; exit 2 ;;
 esac
 

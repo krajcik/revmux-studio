@@ -15,11 +15,13 @@ pub struct Runs {
     roots: Sender<PathBuf>,
     updates: Receiver<Snapshot>,
     selected: Option<PathBuf>,
+    filter: Option<PathBuf>,
     clock: Option<(Id<NSTextField>, Id<NSDate>)>,
 }
 
 impl Runs {
     pub fn new(mut paths: Vec<PathBuf>) -> Self {
+        let filter = paths.first().and_then(|p| p.canonicalize().ok());
         let (roots, added) = mpsc::channel();
         let (tx, updates) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -44,12 +46,32 @@ impl Runs {
             updates,
             snapshot: Snapshot::default(),
             selected: None,
+            filter,
             clock: None,
         }
     }
 
     pub fn add_root(&self, root: PathBuf) {
         let _ = self.roots.send(root);
+    }
+
+    pub fn focus_archive(&mut self, root: PathBuf) {
+        self.filter = Some(root.canonicalize().unwrap_or(root));
+        self.selected = None;
+        if let Some(dir) = &self.filter {
+            self.add_root(dir.clone());
+        }
+    }
+
+    pub fn show_all(&mut self) {
+        self.filter = None;
+        self.selected = None;
+    }
+
+    fn visible(&self, r: &Run) -> bool {
+        self.filter
+            .as_deref()
+            .is_none_or(|p| r.dir.parent().and_then(|t| t.parent()) == Some(p))
     }
 
     pub fn update(&mut self) -> bool {
@@ -64,13 +86,14 @@ impl Runs {
                 true
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                if self.snapshot.runs.is_empty() && !self.snapshot.warnings.is_empty() {
-                    return false;
-                }
-                self.snapshot = Snapshot {
+                let stopped = Snapshot {
                     runs: vec![],
                     warnings: vec!["Наблюдение остановлено. Перезапустите приложение.".into()],
                 };
+                if self.snapshot == stopped {
+                    return false;
+                }
+                self.snapshot = stopped;
                 true
             }
             _ => false,
@@ -85,8 +108,8 @@ impl Runs {
         self.snapshot
             .runs
             .iter()
-            .find(|r| Some(&r.dir) == self.selected.as_ref())
-            .or_else(|| self.snapshot.runs.first())
+            .find(|r| self.visible(r) && Some(&r.dir) == self.selected.as_ref())
+            .or_else(|| self.snapshot.runs.iter().find(|r| self.visible(r)))
     }
 
     pub fn reveal(&self) {
@@ -126,13 +149,28 @@ impl Runs {
         h: f64,
     ) -> (Id<NSView>, Id<NSView>) {
         self.clock = None;
-        let rows = &self.snapshot.runs;
-        let live = rows.iter().filter(|r| r.state == State::Running).count();
-        hint(
-            root,
-            rect(22., TOP + 6., SIDE - 30., 18.),
-            &format!("Активных  {live}     Всего  {}", rows.len()),
-        );
+        let rows: Vec<_> = self
+            .snapshot
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| self.visible(r))
+            .collect();
+        if let Some(dir) = &self.filter {
+            let b = d.button(
+                root,
+                rect(14., TOP - 1., SIDE - 28., 30.),
+                "‹  Все запуски на Mac",
+                Action::ShowAll,
+            );
+            b.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
+        } else {
+            hint(
+                root,
+                rect(22., TOP + 6., SIDE - 30., 18.),
+                &format!("Все запуски на Mac  ·  {}", rows.len()),
+            );
+        }
         let archive = d.button(
             root,
             rect(14., h - 47., SIDE - 28., 31.),
@@ -150,12 +188,12 @@ impl Runs {
             24. + rows.len() as f64 * 53.,
         );
         if self.selected.is_none()
-            && let Some(r) = rows.first().filter(|r| r.state == State::Running)
+            && let Some((_, r)) = rows.first().filter(|(_, r)| r.state == State::Running)
         {
             self.selected = Some(r.dir.clone());
         }
         let current = self.current();
-        for (i, r) in rows.iter().enumerate() {
+        for (i, (index, r)) in rows.iter().enumerate() {
             let title = format!("{} / {}", r.task, r.round);
             let desc = format!("{}  ·  {}", state(r.state).0, project(r));
             d.choice(
@@ -164,7 +202,7 @@ impl Runs {
                 &title,
                 &desc,
                 current.is_some_and(|s| s.dir == r.dir),
-                Action::Run(i),
+                Action::Run(*index),
             );
         }
         let warnings = &self.snapshot.warnings;
@@ -198,7 +236,11 @@ impl Runs {
             text(
                 &pane,
                 rect(0., y, usable, 28.),
-                "Ожидаю запуск RevMux",
+                if self.filter.is_some() {
+                    "В этом архиве нет запусков"
+                } else {
+                    "Ожидаю запуск RevMux"
+                },
                 20.,
                 true,
             )
@@ -206,7 +248,11 @@ impl Runs {
             hint(
                 &pane,
                 rect(0., y + 40., usable, 20.),
-                "Запустите ревью из терминала или Orca. Оно появится здесь автоматически.",
+                if self.filter.is_some() {
+                    "Для наблюдения за всеми проектами нажмите «Все запуски на Mac»."
+                } else {
+                    "Запустите ревью из терминала или Orca. Оно появится здесь автоматически."
+                },
             )
             .setAlignment(NSTextAlignment::Center);
             hint(
@@ -217,7 +263,7 @@ impl Runs {
             .setAlignment(NSTextAlignment::Center);
             return (side, pane);
         };
-        let events: Vec<_> = run
+        let mut events: Vec<_> = run
             .events
             .iter()
             .rev()
@@ -233,6 +279,9 @@ impl Runs {
             })
             .take(8)
             .collect();
+        if events.is_empty() {
+            events.extend(run.events.last());
+        }
         let height = 292. + 57. * run.agents.len() as f64 + 24. * events.len() as f64;
         let doc = scroll(root, area, height);
         let width = doc.bounds().size.width;
@@ -389,7 +438,7 @@ impl Runs {
             );
             hint(
                 &doc,
-                rect(27., y + 31., width - 62., 17.),
+                rect(27., y + 31., width * 0.5 - 35., 17.),
                 &a.lenses.join(", "),
             );
             text(
@@ -417,6 +466,14 @@ impl Runs {
                 "Ожидает" => NSColor::secondaryLabelColor(),
                 _ => NSColor::controlAccentColor(),
             };
+            if a.status == "Ошибка" && !a.detail.is_empty() {
+                hint(
+                    &doc,
+                    rect(width * 0.5, y + 31., width * 0.5 - 28., 17.),
+                    &a.detail,
+                )
+                .setAlignment(NSTextAlignment::Right);
+            }
             label.setTextColor(Some(&color));
             y += 57.;
         }

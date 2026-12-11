@@ -10,6 +10,7 @@ pub struct Target {
 #[derive(Clone, Debug)]
 pub struct Catalog {
     pub profiles: Vec<Profile>,
+    pub built_in_models: Vec<Runner>,
     pub executors: Vec<String>,
     pub efforts: Vec<String>,
     pub lenses: Vec<String>,
@@ -124,6 +125,19 @@ fn yaml(bytes: &[u8]) -> Res<Y> {
 }
 fn effective(j: &J, y: &Y, source: &str) -> Res<Profile> {
     let base = runner(&j["runner"])?;
+    // RevMux fills omitted fields. Keep omissions so changing the base still propagates.
+    let assignment = |mut resolved: Runner, value: Option<&str>| {
+        let Some(spec) = value.filter(|s| !s.is_empty()) else {
+            return (resolved != base).then_some(resolved);
+        };
+        if !spec.contains(':') {
+            resolved.effort.clear();
+        }
+        if !spec.contains('/') {
+            resolved.model.clear();
+        }
+        Some(resolved)
+    };
     let mut agents = vec![];
     for a in items(&j["roster"])? {
         let name = string(&a["name"])?;
@@ -142,9 +156,7 @@ fn effective(j: &J, y: &Y, source: &str) -> Res<Profile> {
                         .or_else(|| v["color"].as_u64().map(|n| n.to_string()))
                 })
                 .unwrap_or_default(),
-            runner: (raw.is_some_and(|v| v["model"].as_str().is_some_and(|s| !s.is_empty()))
-                || r != base)
-                .then_some(r),
+            runner: assignment(r, raw.and_then(|v| v["model"].as_str())),
         });
     }
     let stage = |key: &str| -> Res<Option<Runner>> {
@@ -153,7 +165,7 @@ fn effective(j: &J, y: &Y, source: &str) -> Res<Profile> {
             .find(|v| v["name"] == key)
             .ok_or(FORMAT)?;
         let r = runner(item)?;
-        Ok((!y["stages"][key].is_null() || r != base).then_some(r))
+        Ok(assignment(r, y["stages"][key].as_str()))
     };
     Ok(Profile {
         name: string(&j["name"])?,
@@ -260,8 +272,27 @@ impl Target {
             .iter()
             .find(|v| v["name"] == "profile")
             .ok_or(FORMAT)?;
+        let defaults = Target {
+            cli: self.cli.clone(),
+            config_dir: built,
+            project: None,
+        }
+        .config(&neutral, None)?;
+        let mut built_in_models = Vec::new();
+        for profile in items(&defaults["profiles"])? {
+            for item in std::iter::once(&profile["runner"])
+                .chain(items(&profile["roster"])?)
+                .chain(items(&profile["stages"])?)
+            {
+                let r = runner(item)?;
+                if !r.model.is_empty() && !built_in_models.contains(&r) {
+                    built_in_models.push(r);
+                }
+            }
+        }
         Ok(Catalog {
             profiles,
+            built_in_models,
             executors: strings(&config["vocabulary"]["executors"])?,
             efforts: strings(&config["vocabulary"]["efforts"])?,
             lenses,
