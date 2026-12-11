@@ -116,3 +116,72 @@ fn conflicts_invalid_input_and_links_leave_files_intact() {
     assert!(c.save("focused", &p).is_err());
     assert!(!t.config_dir.join("profiles/new.md").exists());
 }
+
+#[test]
+fn stale_prompt_body_is_a_conflict_and_backup_is_exact() {
+    let (_tmp, target) = setup();
+    let catalog = target.load().unwrap();
+    let mut profile = focused(&target);
+    profile.name = "copy".into();
+    catalog.save("focused", &profile).unwrap();
+    let dir = target
+        .project
+        .as_ref()
+        .unwrap()
+        .join(".revmux/prompts/profiles");
+    let path = dir.join("copy.md");
+    let stale = target.load().unwrap();
+    let mut modified = fs::read(&path).unwrap();
+    modified.extend_from_slice(b"\nexternal edit\r\n");
+    fs::write(&path, &modified).unwrap();
+    profile.description = "changed".into();
+    assert!(stale.save("copy", &profile).is_err());
+    assert_eq!(fs::read(&path).unwrap(), modified);
+    let fresh = target.load().unwrap();
+    fresh.save("copy", &profile).unwrap();
+    let backup = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "bak"))
+        .unwrap();
+    assert_eq!(fs::read(backup).unwrap(), modified);
+    assert!(fs::read(path).unwrap().ends_with(b"\nexternal edit\r\n"));
+}
+
+#[test]
+fn cli_reports_custom_stage_lens_and_tasks_directory() {
+    let (_tmp, target) = setup();
+    let project = target.project.as_ref().unwrap();
+    let settings = project.join(".revmux");
+    fs::create_dir_all(settings.join("prompts")).unwrap();
+    fs::create_dir_all(settings.join("lenses")).unwrap();
+    fs::write(
+        settings.join("lenses/local.md"),
+        b"---\ndescription: fixture\n---\nprivate body",
+    )
+    .unwrap();
+    fs::write(
+        settings.join("prompts/verify.md"),
+        b"---\nmodel: codex/gpt-6.2-sol:high\n---\nfixture",
+    )
+    .unwrap();
+    let tasks = project.join("custom-tasks");
+    fs::write(
+        settings.join("config"),
+        format!("tasks-dir = {}\n", tasks.display()),
+    )
+    .unwrap();
+    let c = target.load().unwrap();
+    assert_eq!(c.tasks_dir, tasks);
+    let mut p = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "focused")
+        .unwrap()
+        .clone();
+    assert_eq!(p.verify.as_ref().unwrap().executor, "codex");
+    p.agents[0].lenses = vec!["local".into()];
+    c.save("focused", &p).unwrap();
+    assert_eq!(focused(&target).agents[0].lenses, vec!["local"]);
+}
