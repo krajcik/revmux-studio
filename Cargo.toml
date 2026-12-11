@@ -1,0 +1,22 @@
+[package]
+name = "revmux-mac"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSAlert", "NSApplication", "NSBox", "NSButton", "NSButtonCell",
+    "NSCell", "NSColor", "NSComboBox", "NSControl", "NSEvent", "NSFont",
+    "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel",
+    "NSPopUpButton", "NSProgressIndicator", "NSResponder", "NSSavePanel",
+    "NSScrollView", "NSSegmentedControl", "NSStackView", "NSText",
+    "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
+] }
+objc2-foundation = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tempfile = "3"
