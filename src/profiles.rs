@@ -142,7 +142,9 @@ fn effective(j: &J, y: &Y, source: &str) -> Res<Profile> {
                         .or_else(|| v["color"].as_u64().map(|n| n.to_string()))
                 })
                 .unwrap_or_default(),
-            runner: (raw.is_some_and(|v| !v["model"].is_null()) || r != base).then_some(r),
+            runner: (raw.is_some_and(|v| v["model"].as_str().is_some_and(|s| !s.is_empty()))
+                || r != base)
+                .then_some(r),
         });
     }
     let stage = |key: &str| -> Res<Option<Runner>> {
@@ -223,7 +225,9 @@ impl Target {
                 .chain([(0, &built)])
             {
                 let path = root.join(&rel);
-                let Some(f) = open(&path)? else { continue };
+                let Some(f) = storage::prompt(&path)? else {
+                    continue;
+                };
                 let version = stamp(&f)?;
                 let mut reader = BufReader::new(f);
                 let h = yaml(&header(&mut reader)?)?;
@@ -465,9 +469,10 @@ impl Catalog {
                 .map(|s| format!("lenses/{s}.md"))
                 .chain(["prompts/verify.md".into(), "prompts/synthesis.md".into()])
             {
-                if let Some(f) = open(&root.join(&rel))? {
+                if let Some(f) = storage::prompt(&root.join(&rel))? {
                     let mut r = BufReader::new(f);
-                    let starts = r.fill_buf().map_err(|_| IO)?.starts_with(b"---");
+                    let first = r.fill_buf().map_err(|_| IO)?;
+                    let starts = first.starts_with(b"---\n") || first.starts_with(b"---\r\n");
                     let b = if starts { header(&mut r)? } else { vec![] };
                     put(layers[i], Path::new(&rel), &b)?;
                 }
@@ -485,16 +490,17 @@ impl Catalog {
         }
         let layer = layers[roots.len() - 1];
         if default_config.is_none() {
+            let filename = format!("prompts/profiles/{}.md", candidate.name);
+            let staged = layer.join(&filename);
+            if staged.exists() && storage::prompt(&staged)?.is_none() {
+                return Err("Имя профиля совпадает с другим именем на этом диске.".into());
+            }
             put(
                 layer,
                 Path::new("config"),
                 &choose(&fs::read(layer.join("config")).map_err(|_| IO)?, chosen)?,
             )?;
-            put(
-                layer,
-                Path::new(&format!("prompts/profiles/{}.md", candidate.name)),
-                &encode(h)?,
-            )?;
+            put(layer, Path::new(&filename), &encode(h)?)?;
         }
         let target = Target {
             cli: self.target.cli.clone(),
@@ -534,7 +540,7 @@ impl Catalog {
         let d = self.documents.get(original).ok_or(FORMAT)?;
         let h = edit_header(old, edited, d.header.clone())?;
         self.check(edited, &h, None)?;
-        let mut f = open(&d.path)?.ok_or(CHANGED)?;
+        let mut f = storage::prompt(&d.path)?.ok_or(CHANGED)?;
         if stamp(&f)? != d.version {
             return Err(CHANGED.into());
         }
@@ -567,7 +573,8 @@ impl Catalog {
         let dest = self.target.roots().last().ok_or(IO)?.join("config");
         let expected = self.configs.last().ok_or(IO)?.as_deref();
         let new = choose(expected.unwrap_or_default(), name)?;
-        self.check(profile, &self.documents[name].header, Some(&new))?;
+        let document = self.documents.get(name).ok_or(CHANGED)?;
+        self.check(profile, &document.header, Some(&new))?;
         self.unchanged()?;
         storage::publish(&dest, &new, expected, open(&dest)?.as_ref())
     }

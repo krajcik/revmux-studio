@@ -81,6 +81,21 @@ pub(super) fn open(path: &Path) -> Res<Option<File>> {
     };
     file_at(&dir, &name(path.file_name().ok_or(IO)?)?)
 }
+
+// RevMux indexes directory entries by exact name even on case-insensitive APFS.
+pub(super) fn prompt(path: &Path) -> Res<Option<File>> {
+    let Some(file) = open(path)? else {
+        return Ok(None);
+    };
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH takes a writable PATH_MAX byte buffer.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+        return Err(IO.into());
+    }
+    let actual = CStr::from_bytes_until_nul(&buf).map_err(|_| IO)?;
+    let actual = Path::new(OsStr::from_bytes(actual.to_bytes()));
+    Ok((actual.file_name() == path.file_name()).then_some(file))
+}
 pub(super) fn bytes(path: &Path) -> Res<Option<Vec<u8>>> {
     open(path)?
         .map(|mut f| {
@@ -104,15 +119,18 @@ pub(super) fn stamp(f: &File) -> Res<Stamp> {
     ))
 }
 static SEQ: AtomicU64 = AtomicU64::new(0);
-fn fresh(dir: &File, suffix: &str) -> Res<(CString, File)> {
+fn unique_name(suffix: &str) -> CString {
+    CString::new(format!(
+        ".revmux-mac-{}-{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+        suffix
+    ))
+    .unwrap()
+}
+fn fresh(dir: &File) -> Res<(CString, File)> {
     loop {
-        let key = CString::new(format!(
-            ".revmux-mac-{}-{}.{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed),
-            suffix
-        ))
-        .unwrap();
+        let key = unique_name("tmp");
         match at(dir, &key, libc::O_EXCL | libc::O_CREAT | libc::O_WRONLY) {
             Ok(f) => return Ok((key, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -120,6 +138,68 @@ fn fresh(dir: &File, suffix: &str) -> Res<(CString, File)> {
         }
     }
 }
+
+fn rename(dir: &File, a: &CStr, b: &CStr, flags: libc::c_uint) -> io::Result<()> {
+    let fd = dir.as_raw_fd();
+    if unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn matches_file(dir: &File, key: &CStr, original: &File, expected: &[u8]) -> Res<bool> {
+    let Some(mut current) = file_at(dir, key)? else {
+        return Ok(false);
+    };
+    let before = stamp(&current)?;
+    let source = stamp(original)?;
+    if (before.0, before.1) != (source.0, source.1) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    current.read_to_end(&mut bytes).map_err(|_| IO)?;
+    Ok(bytes == expected && stamp(&file_at(dir, key)?.ok_or(CHANGED)?)? == before)
+}
+
+fn backup(dir: &File, tmp: &CStr) -> Res<()> {
+    loop {
+        let bak = unique_name("bak");
+        match rename(dir, tmp, &bak, libc::RENAME_EXCL) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(
+                    "Файл заменён. Старая версия осталась в файле .revmux-mac-*.tmp.".into(),
+                );
+            }
+        }
+    }
+}
+
+fn finish_swap(
+    dir: &File,
+    key: &CStr,
+    tmp: &CStr,
+    old: &File,
+    expected: &[u8],
+    out: &File,
+    data: &[u8],
+) -> Res<()> {
+    // A writer outside our lock can replace the file between comparison and swap.
+    if matches_file(dir, tmp, old, expected)? {
+        return backup(dir, tmp);
+    }
+    if matches_file(dir, key, out, data)? {
+        rename(dir, tmp, key, libc::RENAME_SWAP).map_err(|_| IO)?;
+        if matches_file(dir, tmp, out, data)? {
+            unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+            return Err(CHANGED.into());
+        }
+    }
+    backup(dir, tmp)?;
+    Err(CHANGED.into())
+}
+
 pub(super) fn publish(
     path: &Path,
     data: &[u8],
@@ -133,7 +213,7 @@ pub(super) fn publish(
         return Err(IO.into());
     }
     let key = name(path.file_name().ok_or(IO)?)?;
-    let (tmp, mut out) = fresh(&dir, if expected.is_some() { "bak" } else { "tmp" })?;
+    let (tmp, mut out) = fresh(&dir)?;
     let mut keep = false;
     let result = (|| {
         out.write_all(data).map_err(|_| IO)?;
@@ -149,24 +229,24 @@ pub(super) fn publish(
         {
             return Err(IO.into());
         }
+        // COPYFILE_SECURITY also copies the old modification time.
+        out.set_modified(std::time::SystemTime::now())
+            .map_err(|_| IO)?;
         out.sync_all().map_err(|_| IO)?;
         if let Some(expected) = expected {
-            let mut old = file_at(&dir, &key)?.ok_or(CHANGED)?;
-            let version = stamp(&old)?;
-            let mut current = vec![];
-            old.read_to_end(&mut current).map_err(|_| IO)?;
-            if current != expected || stamp(&file_at(&dir, &key)?.ok_or(CHANGED)?)? != version {
+            let old = source.ok_or(CHANGED)?;
+            if !matches_file(&dir, &key, old, expected)? {
                 return Err(CHANGED.into());
             }
-            // The displaced inode is the backup, including open writers, ACLs and xattrs.
-            if unsafe { libc::renameatx_np(fd, tmp.as_ptr(), fd, key.as_ptr(), libc::RENAME_SWAP) }
-                != 0
-            {
-                return Err(IO.into());
-            }
+            rename(&dir, &tmp, &key, libc::RENAME_SWAP).map_err(|_| IO)?;
             keep = true;
-        } else if unsafe { libc::linkat(fd, tmp.as_ptr(), fd, key.as_ptr(), 0) } != 0 {
-            return Err(CHANGED.into());
+            finish_swap(&dir, &key, &tmp, old, expected, &out, data)?;
+        } else {
+            rename(&dir, &tmp, &key, libc::RENAME_EXCL).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => CHANGED,
+                _ => IO,
+            })?;
+            keep = true;
         }
         Ok(())
     })();
@@ -174,4 +254,35 @@ pub(super) fn publish(
         unsafe { libc::unlinkat(fd, tmp.as_ptr(), 0) };
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn competing_save_at_swap_is_restored() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = File::open(temp.path()).unwrap();
+    let path = temp.path().join("config");
+    std::fs::write(&path, b"old").unwrap();
+    let old = File::open(&path).unwrap();
+    let (tmp, mut out) = fresh(&dir).unwrap();
+    out.write_all(b"draft").unwrap();
+    assert!(tmp.to_bytes().ends_with(b".tmp"));
+    std::fs::write(&path, b"external").unwrap();
+    rename(&dir, &tmp, c"config", libc::RENAME_SWAP).unwrap();
+    let result = finish_swap(&dir, c"config", &tmp, &old, b"old", &out, b"draft");
+    assert_eq!(result.unwrap_err(), CHANGED);
+    assert_eq!(std::fs::read(path).unwrap(), b"external");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn creation_distinguishes_conflict_from_io_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config");
+    std::fs::write(&path, b"original").unwrap();
+    assert_eq!(publish(&path, b"new", None, None).unwrap_err(), CHANGED);
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    let too_long = temp.path().join("x".repeat(1024));
+    assert_eq!(publish(&too_long, b"new", None, None).unwrap_err(), IO);
 }

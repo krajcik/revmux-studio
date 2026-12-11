@@ -104,6 +104,9 @@ fn conflicts_invalid_input_and_links_leave_files_intact() {
     p.agents[0].color = "invalid".into();
     assert!(c.save("focused", &p).is_err());
     assert!(c.set_default("missing").is_err());
+    let mut stale = c.clone();
+    stale.profiles[0].name = "renamed".into();
+    assert!(stale.set_default("renamed").is_err());
     let local = t.project.as_ref().unwrap().join(".revmux");
     fs::create_dir(&local).unwrap();
     fs::write(local.join("config"), b"# external").unwrap();
@@ -156,11 +159,7 @@ fn cli_reports_custom_stage_lens_and_tasks_directory() {
     let settings = project.join(".revmux");
     fs::create_dir_all(settings.join("prompts")).unwrap();
     fs::create_dir_all(settings.join("lenses")).unwrap();
-    fs::write(
-        settings.join("lenses/local.md"),
-        b"---\ndescription: fixture\n---\nprivate body",
-    )
-    .unwrap();
+    fs::write(settings.join("lenses/local.md"), b"----\nprivate body").unwrap();
     fs::write(
         settings.join("prompts/verify.md"),
         b"---\nmodel: codex/gpt-6.2-sol:high\n---\nfixture",
@@ -184,6 +183,46 @@ fn cli_reports_custom_stage_lens_and_tasks_directory() {
     p.agents[0].lenses = vec!["local".into()];
     c.save("focused", &p).unwrap();
     assert_eq!(focused(&target).agents[0].lenses, vec!["local"]);
+}
+
+#[test]
+fn exact_case_and_empty_agent_model_follow_cli() {
+    let (_tmp, mut target) = setup();
+    target.project = None;
+    let dir = target.config_dir.join("prompts/profiles");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Focused.md");
+    let text =
+        "---\nmodel: codex\nagents:\n  - {name: proof, lenses: [bugs], model: \"\"}\n---\nfixture";
+    fs::write(&file, text).unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let catalog = target.load().unwrap();
+    let builtin = catalog
+        .profiles
+        .iter()
+        .find(|p| p.name == "focused")
+        .unwrap();
+    assert_eq!(builtin.source, "builtin");
+    if dir.join("focused.md").exists() {
+        assert!(catalog.save("focused", builtin).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+    let mut custom = catalog
+        .profiles
+        .iter()
+        .find(|p| p.name == "Focused")
+        .unwrap()
+        .clone();
+    assert_eq!(custom.source, "user");
+    assert!(custom.agents[0].runner.is_none());
+    custom.runner = builtin.runner.clone();
+    catalog.save("Focused", &custom).unwrap();
+    let updated = target.load().unwrap();
+    assert!(updated.profiles.contains(&custom));
+    assert!(fs::metadata(file).unwrap().modified().unwrap() > std::time::SystemTime::UNIX_EPOCH);
 }
 
 #[test]
