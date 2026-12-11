@@ -59,7 +59,6 @@ use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
 };
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 // Darwin sys/proc_info.h, vnode_fdinfowithpath: proc_fileinfo followed by vnode_info_path.
@@ -94,84 +93,91 @@ fn descriptor_path(pid: i32, fd: i32) -> io::Result<PathBuf> {
 
 /// Only file descriptors held by a RevMux process owned by this user.
 fn live_dirs(warnings: &mut Vec<String>) -> io::Result<HashSet<PathBuf>> {
-    // SAFETY: getuid takes no arguments and reads the real user ID.
-    let uid = unsafe { libc::getuid() }.to_string();
-    let processes = Command::new("/usr/bin/pgrep")
-        .args(["-U", &uid, "-x", "revmux"])
-        .output()?;
-    if processes.status.code() == Some(1) {
-        return Ok(HashSet::new());
-    }
-    if !processes.status.success() {
-        return Err(io::Error::other("pgrep"));
-    }
-    let pids = String::from_utf8_lossy(&processes.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(",");
-    let files = Command::new("/usr/sbin/lsof")
-        .args([
-            "-nP",
-            "-a",
-            "-p",
-            &pids,
-            "-u",
-            &uid,
-            "-c",
-            "/^revmux$/",
-            "-F0fn",
-        ])
-        .output()?;
-    if files.status.code() == Some(1) && files.stderr.is_empty() && files.stdout.is_empty() {
-        return Ok(HashSet::new());
-    }
-    if !files.status.success() && files.stdout.is_empty() {
-        return Err(io::Error::other("lsof"));
+    const PROC_UID_ONLY: u32 = 4; // Darwin sys/proc_info.h
+    // SAFETY: libproc writes PIDs only, within the byte count passed to it.
+    let uid = unsafe { libc::getuid() };
+    let mut pids = vec![0i32; 1024];
+    loop {
+        let capacity = std::mem::size_of_val(pids.as_slice());
+        let n = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast(),
+                capacity as i32,
+            )
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (n as usize) < capacity {
+            pids.truncate(n as usize / size_of::<i32>());
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
     }
     let mut dirs = HashSet::new();
-    let mut pid = None;
-    let mut descriptor = None;
-    let number = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<i32>().ok();
-    for field in files.stdout.split(|b| *b == 0) {
-        let field = field.strip_prefix(b"\n").unwrap_or(field);
-        match field.split_first() {
-            Some((b'p', value)) => {
-                pid = number(value);
-                descriptor = None;
-            }
-            Some((b'f', value)) => descriptor = number(value),
-            Some((b'n', value)) => {
-                let (Some(pid), Some(fd)) = (pid, descriptor) else {
-                    continue;
-                };
-                let path = Path::new(OsStr::from_bytes(value));
-                if !matches!(
-                    path.file_name().and_then(OsStr::to_str),
-                    Some("events.jsonl" | "manifest.json")
-                ) {
-                    continue;
+    for pid in pids {
+        let mut name = [0u8; 64];
+        // SAFETY: the name buffer is writable and its capacity is given in bytes.
+        let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+        if len != 6 || &name[..6] != b"revmux" {
+            continue;
+        }
+        let mut entries = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0
+            };
+            64
+        ];
+        loop {
+            let capacity = std::mem::size_of_val(entries.as_slice());
+            // SAFETY: PROC_PIDLISTFDS returns a packed array of proc_fdinfo records.
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    entries.as_mut_ptr().cast(),
+                    capacity as i32,
+                )
+            };
+            if n <= 0 {
+                if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    warnings.push(format!("Нет доступа к процессу RevMux {pid}"));
                 }
-                // lsof's path is display text. Ask the kernel for the original bytes.
-                match descriptor_path(pid, fd) {
-                    Ok(actual) if actual.file_name() == path.file_name() => {
-                        if let Some(dir) = actual.parent()
-                            && let Ok(dir) = dir.canonicalize()
-                        {
-                            dirs.insert(dir);
-                        }
-                    }
-                    Err(e)
-                        if !matches!(
-                            e.raw_os_error(),
-                            Some(libc::ESRCH | libc::EBADF | libc::ENOENT)
-                        ) =>
+                entries.clear();
+                break;
+            }
+            if (n as usize) < capacity {
+                entries.truncate(n as usize / size_of::<libc::proc_fdinfo>());
+                break;
+            }
+            entries.resize(entries.len() * 2, entries[0]);
+        }
+        for entry in entries {
+            if entry.proc_fd <= 2 || entry.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            match descriptor_path(pid, entry.proc_fd) {
+                Ok(path)
+                    if matches!(
+                        path.file_name().and_then(OsStr::to_str),
+                        Some("events.jsonl" | "manifest.json")
+                    ) =>
+                {
+                    if let Some(dir) = path.parent()
+                        && let Ok(dir) = dir.canonicalize()
                     {
-                        warnings.push(format!("Нет доступа к дескрипторам процесса {pid}"));
+                        dirs.insert(dir);
                     }
-                    _ => {}
                 }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {
+                    warnings.push(format!("Нет доступа к дескрипторам процесса {pid}"));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     Ok(dirs)
