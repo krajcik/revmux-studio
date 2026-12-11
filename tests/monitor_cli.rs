@@ -29,7 +29,7 @@ fn discovers_concurrent_external_rounds_and_retains_results() {
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let mut children = Vec::new();
     let mut expected = Vec::new();
-    for id in ["one", "two"] {
+    for id in ["кириллица", "путь\\со\nзнаками^A"] {
         let wd = tmp.path().join(id);
         let tasks = wd.join("arbitrary archive");
         let dir = tasks.join("task/01-test");

@@ -61,8 +61,38 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+// Darwin sys/proc_info.h, vnode_fdinfowithpath: proc_fileinfo followed by vnode_info_path.
+#[repr(C)]
+struct VnodeFdPath {
+    flags: u32,
+    status: u32,
+    offset: i64,
+    kind: i32,
+    guard_flags: u32,
+    vnode: libc::vnode_info_path,
+}
+
+fn descriptor_path(pid: i32, fd: i32) -> io::Result<PathBuf> {
+    let mut info = std::mem::MaybeUninit::<VnodeFdPath>::zeroed();
+    let size = size_of::<VnodeFdPath>() as i32;
+    // SAFETY: PROC_PIDFDVNODEPATHINFO (2) writes this Darwin struct to the supplied buffer.
+    let count = unsafe { libc::proc_pidfdinfo(pid, fd, 2, info.as_mut_ptr().cast(), size) };
+    if count != size {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel returned a full struct; read only its fixed-size byte array.
+    let name = unsafe { info.assume_init() }.vnode.vip_path;
+    let bytes: Vec<u8> = name
+        .into_iter()
+        .flatten()
+        .take_while(|&b| b != 0)
+        .map(|b| b as u8)
+        .collect();
+    Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
+}
+
 /// Only file descriptors held by a RevMux process owned by this user.
-fn live_dirs() -> io::Result<HashSet<PathBuf>> {
+fn live_dirs(warnings: &mut Vec<String>) -> io::Result<HashSet<PathBuf>> {
     // SAFETY: getuid takes no arguments and reads the real user ID.
     let uid = unsafe { libc::getuid() }.to_string();
     let processes = Command::new("/usr/bin/pgrep")
@@ -91,25 +121,53 @@ fn live_dirs() -> io::Result<HashSet<PathBuf>> {
             "-F0fn",
         ])
         .output()?;
+    if files.status.code() == Some(1) && files.stderr.is_empty() && files.stdout.is_empty() {
+        return Ok(HashSet::new());
+    }
     if !files.status.success() && files.stdout.is_empty() {
         return Err(io::Error::other("lsof"));
     }
     let mut dirs = HashSet::new();
-    let mut descriptor = false;
+    let mut pid = None;
+    let mut descriptor = None;
+    let number = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<i32>().ok();
     for field in files.stdout.split(|b| *b == 0) {
         let field = field.strip_prefix(b"\n").unwrap_or(field);
         match field.split_first() {
-            Some((b'f', value)) => descriptor = value.first().is_some_and(u8::is_ascii_digit),
-            Some((b'n', value)) if descriptor => {
+            Some((b'p', value)) => {
+                pid = number(value);
+                descriptor = None;
+            }
+            Some((b'f', value)) => descriptor = number(value),
+            Some((b'n', value)) => {
+                let (Some(pid), Some(fd)) = (pid, descriptor) else {
+                    continue;
+                };
                 let path = Path::new(OsStr::from_bytes(value));
-                if path.is_absolute()
-                    && matches!(
-                        path.file_name().and_then(OsStr::to_str),
-                        Some("events.jsonl" | "manifest.json")
-                    )
-                    && let Some(dir) = path.parent()
-                {
-                    dirs.insert(dir.canonicalize().unwrap_or_else(|_| dir.to_owned()));
+                if !matches!(
+                    path.file_name().and_then(OsStr::to_str),
+                    Some("events.jsonl" | "manifest.json")
+                ) {
+                    continue;
+                }
+                // lsof's path is display text. Ask the kernel for the original bytes.
+                match descriptor_path(pid, fd) {
+                    Ok(actual) if actual.file_name() == path.file_name() => {
+                        if let Some(dir) = actual.parent()
+                            && let Ok(dir) = dir.canonicalize()
+                        {
+                            dirs.insert(dir);
+                        }
+                    }
+                    Err(e)
+                        if !matches!(
+                            e.raw_os_error(),
+                            Some(libc::ESRCH | libc::EBADF | libc::ENOENT)
+                        ) =>
+                    {
+                        warnings.push(format!("Нет доступа к дескрипторам процесса {pid}"));
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -139,9 +197,10 @@ fn subdirs(root: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
 impl Monitor {
     pub fn scan(&mut self, roots: &[PathBuf]) -> Snapshot {
         let mut warnings = Vec::new();
-        let live = live_dirs()
+        let live = live_dirs(&mut warnings)
             .map_err(|_| warnings.push("Не удалось проверить процессы RevMux".into()))
             .ok();
+        let complete = warnings.is_empty();
         let mut dirs = live.clone().unwrap_or_default();
         if self.roots != roots
             || self
@@ -150,9 +209,14 @@ impl Monitor {
         {
             self.listed = Some(Instant::now());
             self.roots = roots.to_vec();
+            let archive_warnings = warnings.len();
             let mut recent = Vec::new();
-            for root in roots {
-                for task in subdirs(root, &mut warnings) {
+            let unique: HashSet<_> = roots
+                .iter()
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+                .collect();
+            for root in unique {
+                for task in subdirs(&root, &mut warnings) {
                     for round in subdirs(&task, &mut warnings) {
                         for file in ["events.jsonl", "manifest.json"] {
                             match fs::symlink_metadata(round.join(file)) {
@@ -175,7 +239,16 @@ impl Monitor {
                 }
             }
             recent.sort_unstable_by(|a, b| b.cmp(a));
-            dirs.extend(recent.into_iter().take(50).map(|(_, p)| p));
+            dirs.extend(
+                recent
+                    .into_iter()
+                    .filter_map(|(_, p)| p.canonicalize().ok())
+                    .take(50),
+            );
+            if warnings.len() == archive_warnings {
+                self.rounds
+                    .retain(|dir, c| c.seen_live || dirs.contains(dir));
+            }
         }
         dirs.extend(
             self.rounds
@@ -183,11 +256,14 @@ impl Monitor {
                 .filter(|(_, c)| c.follow)
                 .map(|(p, _)| p.clone()),
         );
-        for dir in dirs {
-            let path = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            let active = live
-                .as_ref()
-                .map(|paths| paths.contains(&dir) || paths.contains(&path));
+        for path in dirs {
+            let active = live.as_ref().and_then(|paths| {
+                if paths.contains(&path) {
+                    Some(true)
+                } else {
+                    complete.then_some(false)
+                }
+            });
             let cached = self
                 .rounds
                 .entry(path.clone())
@@ -198,9 +274,11 @@ impl Monitor {
         runs.sort_by(|a, b| {
             (b.state == State::Running)
                 .cmp(&(a.state == State::Running))
-                .then(b.updated.cmp(&a.updated))
+                .then_with(|| instant_key(&b.updated).cmp(&instant_key(&a.updated)))
                 .then(a.dir.cmp(&b.dir))
         });
+        warnings.sort_unstable();
+        warnings.dedup();
         Snapshot { runs, warnings }
     }
 }
@@ -268,6 +346,37 @@ fn timestamp<'a>(v: &'a Value, key: &str) -> &'a str {
         ""
     }
 }
+// Called only for timestamps accepted by timestamp(). Keep all fractional digits.
+fn instant_key(s: &str) -> Option<(i64, &str)> {
+    if s.is_empty() {
+        return None;
+    }
+    let number = |digits: &str| digits.parse::<i32>().unwrap();
+    // SAFETY: tm is a C record of integers and a nullable pointer. timegm reads UTC.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = number(&s[..4]) - 1900;
+    tm.tm_mon = number(&s[5..7]) - 1;
+    tm.tm_mday = number(&s[8..10]);
+    tm.tm_hour = number(&s[11..13]);
+    tm.tm_min = number(&s[14..16]);
+    tm.tm_sec = number(&s[17..19]);
+    let (fraction, zone) = s[19..].split_at(s[19..].find(['Z', '+', '-'])?);
+    let offset = if zone == "Z" {
+        0
+    } else {
+        let minutes = 60 * number(&zone[1..3]) + number(&zone[4..6]);
+        if zone.starts_with('-') {
+            -minutes
+        } else {
+            minutes
+        }
+    };
+    // SAFETY: timegm receives a valid, exclusively borrowed tm.
+    Some((
+        unsafe { libc::timegm(&mut tm) } - i64::from(offset) * 60,
+        fraction.trim_start_matches('.').trim_end_matches('0'),
+    ))
+}
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
@@ -307,6 +416,8 @@ struct Cached {
     manifest: Option<Stamp>,
     findings: Option<Stamp>,
     skipping: bool,
+    seen_live: bool,
+    canceled: bool,
     finished: bool,
     degraded: bool,
     follow: bool,
@@ -332,6 +443,8 @@ impl Cached {
             manifest: None,
             findings: None,
             skipping: false,
+            seen_live: false,
+            canceled: false,
             finished: false,
             degraded: false,
             follow: false,
@@ -396,7 +509,10 @@ impl Cached {
             Err(e) => check(e, "findings.json"),
             _ => {}
         }
-        self.run.state = if self.finished && self.degraded {
+        self.seen_live |= active == Some(true);
+        self.run.state = if self.canceled {
+            State::Interrupted
+        } else if self.finished && self.degraded {
             State::Degraded
         } else if self.finished && !failed {
             State::Complete
@@ -416,7 +532,9 @@ impl Cached {
         let mut f = regular(path)?;
         let meta = f.metadata()?;
         if self.inode != meta.ino() || self.offset > meta.len() {
+            let seen_live = self.seen_live;
             *self = Self::new(self.run.dir.clone());
+            self.seen_live = seen_live;
             self.inode = meta.ino();
         }
         if self.offset == meta.len() {
@@ -493,6 +611,10 @@ impl Cached {
                 self.run.stage = field(v, "stage").into();
                 "Стадия"
             }
+            "run_canceled" => {
+                self.canceled = true;
+                "Запуск отменён"
+            }
             "agent_started" => "Запущен",
             "agent_done" => "Завершён",
             "agent_degraded" => {
@@ -558,6 +680,67 @@ mod tests {
         writeln!(f, r#"{{"kind":"agent_degraded","agent":"late"}}"#).unwrap();
         c.refresh(Some(false), &mut vec![]);
         assert_eq!(c.run.state, State::Degraded);
+    }
+    #[test]
+    fn cancellation_overrides_agent_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Cached::new(tmp.path().to_owned());
+        fs::write(
+            tmp.path().join("events.jsonl"),
+            "{\"kind\":\"agent_degraded\"}\n{\"kind\":\"run_canceled\"}\n",
+        )
+        .unwrap();
+        c.refresh(Some(false), &mut vec![]);
+        assert_eq!(c.run.state, State::Interrupted);
+        assert!(c.run.events.last().unwrap().ends_with("Запуск отменён"));
+    }
+    #[test]
+    fn history_follows_selected_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("task/round");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("events.jsonl"), "").unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let roots = [tmp.path().to_owned()];
+        let mut monitor = Monitor::default();
+        assert!(monitor.scan(&roots).runs.iter().any(|r| r.dir == dir));
+        assert!(!monitor.scan(&[]).runs.iter().any(|r| r.dir == dir));
+    }
+    #[test]
+    fn removes_deleted_history_and_deduplicates_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let alias = root.path().join("alias");
+        let tasks = root.path().join("tasks");
+        let dir = tasks.join("task/round");
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&tasks, &alias).unwrap();
+        fs::write(dir.join("manifest.json"), "incomplete").unwrap();
+        let roots = [tasks, alias];
+        let dir = dir.canonicalize().unwrap();
+        let mut monitor = Monitor::default();
+        let snap = monitor.scan(&roots);
+        assert_eq!(snap.runs.iter().filter(|r| r.dir == dir).count(), 1);
+        assert_eq!(
+            snap.warnings
+                .iter()
+                .filter(|w| w.ends_with(&*dir.to_string_lossy()))
+                .count(),
+            1
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        monitor.listed = None;
+        assert!(!monitor.scan(&roots).runs.iter().any(|r| r.dir == dir));
+    }
+    #[test]
+    fn ordering_uses_utc_and_subseconds() {
+        assert!(
+            instant_key("2026-11-01T01:10:00-05:00") > instant_key("2026-11-01T01:50:00-04:00")
+        );
+        assert!(instant_key("2026-11-01T00:00:00.1Z") > instant_key("2026-11-01T00:00:00Z"));
+        assert_eq!(
+            instant_key("2026-11-01T00:00:00.10Z"),
+            instant_key("2026-11-01T01:00:00.1+01:00")
+        );
     }
     #[test]
     fn agent_done_is_not_completion() {
