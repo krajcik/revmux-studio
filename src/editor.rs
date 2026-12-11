@@ -16,10 +16,14 @@ pub struct Editor {
     form: Option<Form>,
     note: String,
     expanded: Option<usize>,
+    advanced: bool,
 }
 
 struct Form {
     base: Assignment,
+    description: Option<Id<NSTextField>>,
+    labels: Vec<(usize, Id<NSTextField>)>,
+    reveal: Option<NSRect>,
     extra: Option<Assignment>,
     name: Option<Id<NSTextField>>,
     save: Id<NSButton>,
@@ -153,6 +157,7 @@ impl Editor {
             draft,
             form: None,
             expanded: None,
+            advanced: false,
             note: String::new(),
         }
     }
@@ -186,6 +191,9 @@ impl Editor {
         let (Some(form), Some(p)) = (&self.form, &mut self.draft) else {
             return;
         };
+        if let Some(field) = &form.description {
+            p.description = field.stringValue().to_string();
+        }
         if let Some(r) = form.base.read() {
             p.runner = r;
         }
@@ -206,18 +214,65 @@ impl Editor {
         }
     }
 
+    pub fn reveal(&self) -> Option<NSRect> {
+        self.form.as_ref()?.reveal
+    }
+
     pub fn indicate(&mut self) {
+        let before = self.draft.clone();
         self.capture();
-        let Some(form) = &self.form else { return };
-        let dirty = self.dirty();
-        if form.save.isEnabled() != dirty {
-            form.save.setEnabled(dirty);
-            form.status.setStringValue(&NSString::from_str(if dirty {
-                "Не сохранено"
-            } else {
-                ""
-            }));
+        if before == self.draft {
+            return;
         }
+        let (Some(form), Some(p)) = (&self.form, &self.draft) else {
+            return;
+        };
+        let dirty = self.dirty();
+        form.save.setEnabled(dirty);
+        form.status
+            .setStringValue(&NSString::from_str(&self.changes()));
+        for (idx, label) in &form.labels {
+            let runner = match idx {
+                1 => p.synthesis.as_ref(),
+                2 => p.verify.as_ref(),
+                i => p.agents.get(*i - 3).and_then(|a| a.runner.as_ref()),
+            };
+            label.setStringValue(&NSString::from_str(&role_model(
+                runner.unwrap_or(&p.runner),
+            )));
+        }
+    }
+
+    fn changes(&self) -> String {
+        let (Ok(c), Some(p)) = (&self.catalog, &self.draft) else {
+            return String::new();
+        };
+        let Some(saved) = c.profiles.iter().find(|s| s.name == p.name) else {
+            return String::new();
+        };
+        if p == saved {
+            return self.note.clone();
+        }
+        let mut parts = Vec::new();
+        if saved.runner != p.runner {
+            parts.push("модель профиля".to_owned());
+        }
+        if saved.agents != p.agents {
+            let changed = p
+                .agents
+                .iter()
+                .filter(|a| !saved.agents.contains(a))
+                .count()
+                .max(saved.agents.len().saturating_sub(p.agents.len()));
+            parts.push(format!("участники ({changed})"));
+        }
+        if saved.synthesis != p.synthesis || saved.verify != p.verify {
+            parts.push("этапы".into());
+        }
+        if saved.description != p.description {
+            parts.push("описание".into());
+        }
+        format!("Не сохранено · {}", parts.join(", "))
     }
 
     fn load(&mut self, name: &str, note: &str) {
@@ -269,6 +324,7 @@ impl Editor {
                     if let Ok(c) = &self.catalog {
                         self.draft = c.profiles.get(i).cloned();
                         self.expanded = None;
+                        self.advanced = false;
                     }
                 }
                 _ => {}
@@ -282,6 +338,10 @@ impl Editor {
         };
         let name = p.name.clone();
         match action {
+            Action::Advanced => {
+                self.advanced = !self.advanced;
+                self.expanded = None;
+            }
             Action::Expand(idx) => self.expanded = (self.expanded != Some(idx)).then_some(idx),
             Action::ChangeRunner(idx) => {
                 let effort = p.runner.effort.clone();
@@ -342,10 +402,13 @@ impl Editor {
             Action::AllAgents => {
                 let a = alert(
                     mtm,
-                    "Назначить базовую модель всем участникам?",
+                    &format!(
+                        "Сбросить отдельные назначения ({})?",
+                        p.agents.iter().filter(|a| a.runner.is_some()).count()
+                    ),
                     "Участники будут наследовать исполнителя, модель и усилие профиля. Назначения этапов сохранятся.",
                 );
-                a.addButtonWithTitle(ns_string!("Назначить"));
+                a.addButtonWithTitle(ns_string!("Сбросить"));
                 a.addButtonWithTitle(ns_string!("Отмена"));
                 if a.runModal() == NSAlertFirstButtonReturn {
                     for a in &mut p.agents {
@@ -449,6 +512,14 @@ fn group(parent: &NSView, frame: NSRect) {
         &NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.035),
         12.,
     );
+}
+
+fn role_model(r: &Runner) -> String {
+    if r.model.is_empty() {
+        r.executor.clone()
+    } else {
+        format!("{}  ·  {}", r.executor, r.model)
+    }
 }
 
 fn runner_name(r: &Runner) -> String {
@@ -581,20 +652,14 @@ impl Editor {
             true,
         );
         title.setToolTip(Some(&NSString::from_str(&p.description)));
-        let star = d.icon(
-            root,
-            rect(right - 206., 20., 35., 31.),
-            if default { "star.fill" } else { "star" },
-            if default {
-                "Профиль по умолчанию"
-            } else {
-                "Сделать профилем по умолчанию"
-            },
-            Action::Default,
-        );
-        star.setEnabled(!default);
-        if default {
-            star.setContentTintColor(Some(&NSColor::systemOrangeColor()));
+        if !default {
+            let star = d.button(
+                root,
+                rect(right - 333., 19., 162., 32.),
+                "По умолчанию в CLI",
+                Action::Default,
+            );
+            star.setToolTip(Some(ns_string!("Сделать профилем CLI по умолчанию")));
         }
         d.icon(
             root,
@@ -622,21 +687,24 @@ impl Editor {
             "user" => "Личный профиль",
             _ => "Встроенный профиль",
         };
-        let caption = if !self.note.is_empty() {
-            self.note.as_str()
-        } else if dirty {
-            "Не сохранено"
+        let summary = if default {
+            format!("★  По умолчанию в CLI   ·   {source}")
         } else {
-            source
+            source.into()
         };
-        let status = hint(root, rect(SIDE + 33., 52., width - 70., 18.), caption);
-        status.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
+        let source_label = hint(root, rect(SIDE + 33., 52., width - 356., 18.), &summary);
+        source_label.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
+        let status = hint(root, rect(right - 315., 52., 315., 18.), &self.changes());
+        status.setAlignment(NSTextAlignment::Right);
         let extra_height = match self.expanded {
             Some(1 | 2) => 56.,
             Some(_) => 100.,
             None => 0.,
         };
-        let height = 332. + p.agents.len() as f64 * ROW + extra_height;
+        let height = 228.
+            + p.agents.len() as f64 * ROW
+            + extra_height
+            + if self.advanced { 178. } else { 0. };
         let pane = scroll(root, rect(SIDE + 1., 82., width, h - 82.), height);
         let width = pane.bounds().size.width;
         let panel = width - 60.;
@@ -644,11 +712,8 @@ impl Editor {
         let mut form = Form {
             base: {
                 group(&pane, rect(30., 6., panel, 79.));
-                for (x, label) in [
-                    (48., "Исполнитель"),
-                    (190., "Модель профиля"),
-                    (width - 149., "Усилие"),
-                ] {
+                for (x, label) in [(48., "Исполнитель"), (190., "Модель профиля")]
+                {
                     hint(&pane, rect(x, 19., 150., 18.), label);
                 }
                 Assignment::draw(
@@ -662,16 +727,24 @@ impl Editor {
                 )
             },
             name: None,
+            description: None,
+            labels: vec![],
+            reveal: None,
             extra: None,
             save,
             status,
         };
+        form.base.effort.setHidden(!self.advanced);
+        form.base
+            .model
+            .setFrame(rect(188., 43., controls - 143., 24.));
         text(&pane, rect(32., 114., 210., 22.), "Участники", 16., true);
-        if p.agents.iter().any(|a| a.runner.is_some()) {
+        let count = p.agents.iter().filter(|a| a.runner.is_some()).count();
+        if count > 0 {
             let reset = d.button(
                 &pane,
-                rect(width - 230., 108., 153., 30.),
-                "Снять исключения",
+                rect(width - 311., 108., 234., 30.),
+                &format!("Сбросить отдельные назначения ({count})"),
                 Action::AllAgents,
             );
             reset.setBordered(false);
@@ -705,9 +778,44 @@ impl Editor {
         ];
         for (idx, name, r, agent) in participants.chain(stages) {
             if idx == 1 {
-                y += 26.;
-                text(&pane, rect(32., y, 290., 24.), "После поиска", 16., true);
-                y += 32.;
+                y += 20.;
+                text(
+                    &pane,
+                    rect(32., y + 4., 210., 23.),
+                    if self.advanced {
+                        "⌄   Дополнительно"
+                    } else {
+                        "›   Дополнительно"
+                    },
+                    15.,
+                    true,
+                );
+                hint(
+                    &pane,
+                    rect(width - 360., y + 5., 324., 20.),
+                    "Усилие, описание, синтез и проверка",
+                )
+                .setAlignment(NSTextAlignment::Right);
+                d.hit(
+                    &pane,
+                    rect(30., y - 3., panel, 34.),
+                    "Дополнительно · синтез и проверка",
+                    Action::Advanced,
+                );
+                if !self.advanced {
+                    break;
+                }
+                form.reveal = Some(rect(30., y, panel, 205.));
+                y += 40.;
+                hint(&pane, rect(35., y + 5., 140., 18.), "Усилие профиля");
+                form.base.effort.setFrame(rect(165., y, 128., 28.));
+                form.description = Some(input(
+                    &pane,
+                    rect(307., y + 2., width - 340., 24.),
+                    &p.description,
+                    "Описание профиля",
+                ));
+                y += 43.;
                 group(
                     &pane,
                     rect(
@@ -731,7 +839,7 @@ impl Editor {
             }
             let expanded = self.expanded == Some(idx);
             let row_h = if agent.is_some() { ROW } else { 46. };
-            let label = r.map(runner_name).unwrap_or_else(|| INHERIT.into());
+            let label = role_model(r.unwrap_or(&p.runner));
             let summary = if let Some(a) = agent {
                 let lenses = a.lenses.join(", ");
                 text(&pane, rect(48., y + 8., panel * 0.47, 21.), name, 14., true);
@@ -751,7 +859,7 @@ impl Editor {
                 &pane,
                 rect(
                     width - panel * 0.48 - 78.,
-                    y + row_h / 2. - 9.,
+                    y + row_h / 2. - 19.,
                     panel * 0.48,
                     20.,
                 ),
@@ -760,9 +868,23 @@ impl Editor {
                 false,
             );
             value.setAlignment(NSTextAlignment::Right);
-            if r.is_none() {
-                value.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            }
+            let detail = match r {
+                None => "Из профиля",
+                Some(r) if r.effort.is_empty() => "Своё назначение",
+                Some(r) => r.effort.as_str(),
+            };
+            hint(
+                &pane,
+                rect(
+                    width - panel * 0.48 - 78.,
+                    y + row_h / 2. + 2.,
+                    panel * 0.48,
+                    18.,
+                ),
+                detail,
+            )
+            .setAlignment(NSTextAlignment::Right);
+            form.labels.push((idx, value));
             let arrow = if expanded { "⌄" } else { "›" };
             hint(
                 &pane,
@@ -773,12 +895,13 @@ impl Editor {
             d.hit(
                 &pane,
                 rect(30., y, panel, row_h),
-                &summary,
+                &format!("Изменить назначение · {summary}"),
                 Action::Expand(idx),
             );
             y += row_h;
             if expanded {
                 let top = y;
+                form.reveal = Some(rect(30., y - row_h, panel, row_h + extra_height));
                 if let Some(a) = agent {
                     form.name = Some(input(
                         &pane,

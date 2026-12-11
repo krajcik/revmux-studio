@@ -99,6 +99,25 @@ impl Runs {
         }
     }
 
+    pub fn open(&self, file: &str) -> bool {
+        let Some(run) = self.current() else {
+            return false;
+        };
+        let path = run.dir.join(file);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Some(name) = path.to_str() else {
+            return false;
+        };
+        // Use a plain text viewer even when the user registered another JSON handler.
+        #[allow(deprecated)]
+        NSWorkspace::sharedWorkspace().openFile_withApplication(
+            &NSString::from_str(name),
+            Some(&NSString::from_str("/System/Applications/TextEdit.app")),
+        )
+    }
+
     pub fn draw(
         &mut self,
         root: &NSView,
@@ -218,7 +237,29 @@ impl Runs {
         let doc = scroll(root, area, height);
         let width = doc.bounds().size.width;
         let caption = format!("{} / {}", run.task, run.round);
-        text(&doc, rect(30., 19., width - 121., 34.), &caption, 23., true);
+        let mut edge = width - 81.;
+        for (file, title) in [("report.md", "Открыть отчёт"), ("events.jsonl", "Журнал")]
+        {
+            if file == "events.jsonl" && run.state == State::Complete {
+                continue;
+            }
+            if run
+                .dir
+                .join(file)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            {
+                let size = if file == "report.md" { 130. } else { 86. };
+                d.button(
+                    &doc,
+                    rect(edge - size, 20., size, 32.),
+                    title,
+                    Action::Artifact(file),
+                );
+                edge -= size + 6.;
+            }
+        }
+        text(&doc, rect(30., 19., edge - 40., 34.), &caption, 23., true);
         d.icon(
             &doc,
             rect(width - 70., 20., 38., 32.),
@@ -251,6 +292,7 @@ impl Runs {
             other => other,
         };
         let done = run.agents.iter().filter(|a| a.status == "Завершён").count();
+        let errors = run.agents.iter().filter(|a| a.status == "Ошибка").count();
         let found = run.findings.map(|n| n.to_string()).unwrap_or("—".into());
         let profile = if run.profile.is_empty() {
             "—"
@@ -282,7 +324,14 @@ impl Runs {
         for (i, (key, val)) in [
             ("Состояние", status),
             ("Профиль", profile),
-            ("Этап", stage),
+            (
+                if run.state == State::Running {
+                    "Этап"
+                } else {
+                    "Последний этап"
+                },
+                stage,
+            ),
             ("Время", &elapsed),
             ("Замечания", &found),
         ]
@@ -312,11 +361,11 @@ impl Runs {
         text(
             &doc,
             rect(26., 197., 300., 22.),
-            &format!("Участники    {done} из {}", run.agents.len()),
+            &format!("Готово {done} из {}     Ошибок {errors}", run.agents.len()),
             16.,
             true,
         );
-        let stamp = run.updated.get(..19).unwrap_or("—").replace('T', "  ");
+        let stamp = short_time(&run.updated);
         hint(
             &doc,
             rect(width - 330., 200., 300., 18.),
@@ -420,6 +469,7 @@ fn state(state: State) -> (&'static str, Id<NSColor>) {
         State::Running => ("В работе", NSColor::controlAccentColor()),
         State::Complete => ("Завершён", NSColor::systemGreenColor()),
         State::Degraded => ("С ошибками", NSColor::systemOrangeColor()),
+        State::Canceled => ("Отменён", NSColor::systemOrangeColor()),
         State::Interrupted => ("Прерван", NSColor::systemRedColor()),
         State::Unknown => ("Нет данных", NSColor::secondaryLabelColor()),
     }

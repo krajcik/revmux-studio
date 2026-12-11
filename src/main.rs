@@ -33,6 +33,8 @@ enum Action {
     Run(usize),
     Archive,
     Reveal,
+    Artifact(&'static str),
+    Advanced,
 }
 
 #[derive(Default)]
@@ -327,6 +329,16 @@ impl Session {
                 }
             }
             Action::Reveal => self.runs.reveal(),
+            Action::Artifact(file) => {
+                if !self.runs.open(file) {
+                    alert(
+                        d.mtm(),
+                        "Файл недоступен",
+                        "Проверьте папку раунда в Finder.",
+                    )
+                    .runModal();
+                }
+            }
             _ => {
                 if let Err(e) = self.editor.act(d.mtm(), action) {
                     alert(d.mtm(), "Изменения не применены", &e).runModal();
@@ -342,6 +354,13 @@ impl Session {
             }
         }
         self.draw(d);
+        if matches!(
+            action,
+            Action::AddAgent | Action::Expand(_) | Action::Advanced
+        ) && let (Some(detail), Some(area)) = (&self.detail, self.editor.reveal())
+        {
+            detail.scrollRectToVisible(area);
+        }
     }
 
     fn draw(&mut self, d: &Delegate) {
