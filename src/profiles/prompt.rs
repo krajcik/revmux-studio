@@ -24,7 +24,26 @@ pub struct Prompt {
     pub name: String,
     pub text: String,
     pub source: String,
-    version: Stamp,
+    version: Option<Stamp>,
+}
+
+impl Prompt {
+    /// An unpublished lens has no source file to read or overwrite.
+    pub fn new_lens(name: &str, description: &str) -> Res<Self> {
+        safe_name(name)?;
+        let description = serde_json::to_string(description).map_err(|_| FORMAT)?;
+        Ok(Self {
+            kind: Kind::Lens,
+            name: name.into(),
+            text: format!("---\ndescription: {description}\n---\n"),
+            source: String::new(),
+            version: None,
+        })
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.version.is_none()
+    }
 }
 
 pub(super) fn resolve(
@@ -267,22 +286,44 @@ impl Catalog {
             name: name.into(),
             text,
             source: source.into(),
-            version,
+            version: Some(version),
         })
+    }
+
+    /// Read only the lens header when drawing its catalog entry.
+    pub fn lens_description(&self, name: &str) -> Res<String> {
+        let (_, _, file) = self.prompt_file(Kind::Lens, name)?;
+        let mut reader = BufReader::new(file);
+        let first = reader.fill_buf().map_err(|_| IO)?;
+        if !first.starts_with(b"---\n") && !first.starts_with(b"---\r\n") {
+            return Ok(String::new());
+        }
+        let mut fields = yaml(&header(&mut reader)?)?;
+        fields.apply_merge().map_err(|_| FORMAT)?;
+        Ok(fields["description"].as_str().unwrap_or_default().into())
     }
 
     pub fn validate_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<()> {
         self.check_prompt(original, name, text).map(|_| ())
     }
 
-    fn check_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<Inputs> {
+    pub fn check_new_name(&self, kind: Kind, name: &str) -> Res<()> {
         safe_name(name)?;
-        let exists = match original.kind {
+        let exists = match kind {
             Kind::Profile => self.documents.keys().any(|s| s.eq_ignore_ascii_case(name)),
             Kind::Lens => self.lenses.iter().any(|s| s.eq_ignore_ascii_case(name)),
         };
-        if name != original.name && exists {
+        if exists {
             return Err("Документ с таким именем уже существует.".into());
+        }
+        Ok(())
+    }
+
+    fn check_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<Inputs> {
+        if original.is_new() || name != original.name {
+            self.check_new_name(original.kind, name)?;
+        } else {
+            safe_name(name)?;
         }
         let (h, body) = metadata(original.kind, text)?;
         validate_body(text, body)?;
@@ -305,20 +346,25 @@ impl Catalog {
     /// резервирования или отката перечитайте документ перед новой правкой.
     pub fn save_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<()> {
         let inputs = self.check_prompt(original, name, text)?;
-        let (path, source, mut file) = self.prompt_file(original.kind, &original.name)?;
-        if stamp(&file)? != original.version || source != original.source {
-            return Err(CHANGED.into());
-        }
         let dest = self
             .target
             .roots()
             .last()
             .ok_or(IO)?
             .join(original.kind.relative(name));
+        let Some(version) = &original.version else {
+            return storage::publish(&dest, text.as_bytes(), None, None, None, || {
+                self.unchanged(&inputs)
+            });
+        };
+        let (path, source, mut file) = self.prompt_file(original.kind, &original.name)?;
+        if &stamp(&file)? != version || source != original.source {
+            return Err(CHANGED.into());
+        }
         let mut old = Vec::new();
         if path == dest {
             file.read_to_end(&mut old).map_err(|_| IO)?;
-            if stamp(&file)? != original.version {
+            if &stamp(&file)? != version {
                 return Err(CHANGED.into());
             }
         }
@@ -327,7 +373,7 @@ impl Catalog {
             text.as_bytes(),
             (path == dest).then_some(old.as_slice()),
             Some(&file),
-            Some((&path, &original.version)),
+            Some((&path, version)),
             || self.unchanged(&inputs),
         )
     }

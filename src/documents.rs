@@ -4,8 +4,22 @@ use objc2_foundation::{MainThreadMarker, NSRange, NSString, ns_string};
 use revmux_mac::profiles::{Catalog, Kind, Prompt, Target};
 use std::thread::{self, JoinHandle};
 
+mod library;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Screen {
+    Texts,
+    Library,
+    Lens,
+}
+
 #[derive(Clone, Copy)]
 pub enum Cmd {
+    NewLens,
+    EditLens(usize),
+    CopyLens(usize),
+    Assign(usize),
+    Library,
     Kind(usize),
     Select(usize),
     Copy,
@@ -18,6 +32,8 @@ pub enum Cmd {
 
 enum ResultView {
     Opened(Prompt),
+    CopyDraft(Prompt, String),
+    Descriptions(Vec<String>),
     Valid,
     Saved(Box<(Catalog, Prompt)>),
     NeedReload(String),
@@ -25,6 +41,8 @@ enum ResultView {
 type Job = JoinHandle<Result<ResultView, String>>;
 
 pub struct Documents {
+    screen: Screen,
+    descriptions: Vec<String>,
     catalog: Catalog,
     target: Target,
     doc: Option<Prompt>,
@@ -274,22 +292,34 @@ impl Documents {
         target: Target,
         profile: &str,
     ) -> Result<Self, String> {
-        let request = catalog.clone();
+        let mut docs = Self::lenses(mtm, catalog, target)?;
+        let request = docs.catalog.clone();
         let name = profile.to_owned();
-        let job =
-            thread::spawn(move || request.prompt(Kind::Profile, &name).map(ResultView::Opened));
+        docs.job = Some(thread::spawn(move || {
+            request.prompt(Kind::Profile, &name).map(ResultView::Opened)
+        }));
+        docs.screen = Screen::Texts;
+        docs.kind = Kind::Profile;
+        docs.name = profile.into();
+        docs.message = "Загружаю профиль…".into();
+        Ok(docs)
+    }
+
+    pub fn lenses(mtm: MainThreadMarker, catalog: Catalog, target: Target) -> Result<Self, String> {
         let view = TextArea::new(mtm, true, "Текст инструкции и заголовок YAML");
         view.view.setEditable(false);
         Ok(Self {
+            screen: Screen::Library,
+            descriptions: Vec::new(),
             catalog,
             target,
             doc: None,
-            kind: Kind::Profile,
-            name: profile.into(),
+            kind: Kind::Lens,
+            name: String::new(),
             writing: false,
             view,
-            job: Some(job),
-            message: "Загружаю профиль…".into(),
+            job: None,
+            message: String::new(),
             status: None,
             error: false,
             field: None,
@@ -297,18 +327,20 @@ impl Documents {
         })
     }
 
+    fn dirty(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| {
+            doc.is_new() || doc.name != self.name || doc.text != self.view.view.string().to_string()
+        })
+    }
+
     pub fn edited(&mut self) {
         if self.job.is_some() {
             return;
         }
-        self.message = if self
-            .doc
-            .as_ref()
-            .is_none_or(|doc| self.view.view.string().to_string() == doc.text)
-        {
-            String::new()
-        } else {
+        self.message = if self.dirty() {
             "Не сохранено".into()
+        } else {
+            String::new()
         };
         self.error = false;
         if let Some(label) = &self.status {
@@ -323,11 +355,7 @@ impl Documents {
             alert(mtm, "Идёт запись", "Дождитесь результата сохранения.").runModal();
             return false;
         }
-        if self
-            .doc
-            .as_ref()
-            .is_none_or(|doc| doc.text == self.view.view.string().to_string())
-        {
+        if !self.dirty() {
             return true;
         }
         let a = alert(
@@ -404,7 +432,20 @@ impl Documents {
         self.view.view.setEditable(self.doc.is_some());
         self.error = result.is_err();
         self.message = match result {
+            Ok(ResultView::Descriptions(descriptions)) => {
+                self.descriptions = descriptions;
+                return true;
+            }
+            Ok(ResultView::CopyDraft(doc, name)) => {
+                self.replace(mtm, doc);
+                self.screen = Screen::Lens;
+                self.name = name;
+                "Черновик копии. Проверьте текст и нажмите «Сохранить».".into()
+            }
             Ok(ResultView::Opened(doc)) => {
+                if self.screen == Screen::Library {
+                    self.screen = Screen::Lens;
+                }
                 self.replace(mtm, doc);
                 String::new()
             }
@@ -420,7 +461,12 @@ impl Documents {
                 self.catalog = catalog;
                 self.replace(mtm, saved);
                 self.changed = true;
-                "Сохранено и проверено в RevMux".into()
+                if self.screen == Screen::Lens {
+                    self.screen = Screen::Library;
+                    self.doc = None;
+                    self.descriptions.clear();
+                }
+                format!("Сохранено и проверено в RevMux · {}", self.name)
             }
             Ok(ResultView::Valid) => "RevMux принял документ. Файл не изменён.".into(),
             Err(e) => e,
@@ -433,6 +479,14 @@ impl Documents {
             return Ok(());
         }
         match cmd {
+            Cmd::NewLens => self.new_lens(mtm)?,
+            Cmd::EditLens(i) | Cmd::CopyLens(i) => {
+                self.open_lens(mtm, i, matches!(cmd, Cmd::CopyLens(_)))?
+            }
+            Cmd::Assign(_index) => {}
+            Cmd::Library => {
+                self.back(mtm);
+            }
             Cmd::Kind(i) => self.select(mtm, if i == 0 { Kind::Profile } else { Kind::Lens }, 0)?,
             Cmd::Select(i) => self.select(mtm, self.kind, i)?,
             Cmd::Help => self.field = if self.field.is_none() { Some(0) } else { None },
@@ -499,34 +553,21 @@ impl Documents {
                 self.edited();
             }
             Cmd::Copy | Cmd::Save | Cmd::Validate => {
+                if self.screen == Screen::Library {
+                    return Ok(());
+                }
                 let mut name = self.name.clone();
                 if matches!(cmd, Cmd::Copy) {
-                    let dialog = alert(
-                        mtm,
-                        "Создать копию",
-                        "Введите имя без расширения. В копию войдут текущие правки.",
-                    );
-                    let input = NSTextField::textFieldWithString(
-                        &NSString::from_str(&format!("{name}-copy")),
-                        mtm,
-                    );
-                    input.setFrame(rect(0., 0., 300., 25.));
-                    input.setAccessibilityLabel(Some(ns_string!("Имя копии")));
-                    dialog.setAccessoryView(Some(&input));
-                    dialog.window().setInitialFirstResponder(Some(&input));
-                    dialog.addButtonWithTitle(ns_string!("Создать"));
-                    dialog.addButtonWithTitle(ns_string!("Отмена"));
-                    if dialog.runModal() != NSAlertFirstButtonReturn {
+                    let Some(copy) =
+                        library::copy_name(mtm, &name, "В копию войдут текущие правки.", "Создать")
+                    else {
                         return Ok(());
-                    }
-                    name = input.stringValue().to_string().trim().into();
-                    if name == self.name {
-                        return Err("Введите другое имя.".into());
-                    }
+                    };
+                    name = copy;
+                    self.catalog.check_new_name(self.kind, &name)?;
                 }
                 let text = self.view.view.string().to_string();
-                if matches!(cmd, Cmd::Save) && self.doc.as_ref().is_some_and(|doc| text == doc.text)
-                {
+                if matches!(cmd, Cmd::Save) && !self.dirty() {
                     self.message = "Изменений нет".into();
                     self.error = false;
                     return Ok(());
@@ -564,32 +605,47 @@ impl Documents {
 
 impl Documents {
     pub fn draw(&mut self, root: &NSView, d: &Delegate, w: f64, h: f64) -> Id<NSView> {
+        if self.screen == Screen::Library {
+            return self.draw_library(root, d, w, h);
+        }
         let idle = self.job.is_none();
         let enabled = idle && self.doc.is_some();
-        d.back(root, "Настройки");
-        let kind = popup(
-            root,
-            rect(132., 14., 112., 30.),
-            &["Профиль".into(), "Линза".into()],
-            if self.kind == Kind::Profile {
-                "Профиль"
-            } else {
-                "Линза"
-            },
-            "Тип документа",
-        );
-        d.bind(&kind, Action::Document(Cmd::Kind(0)));
-        let names = self.names(self.kind);
-        let select = popup(
-            root,
-            rect(253., 14., w - 454., 30.),
-            &names,
-            &self.name,
-            "Открыть документ",
-        );
-        d.bind(&select, Action::Document(Cmd::Select(0)));
-        kind.setEnabled(idle);
-        select.setEnabled(idle);
+        if self.screen == Screen::Lens {
+            let back = d.button(
+                root,
+                rect(17., 14., 112., 30.),
+                "‹ Линзы",
+                Action::Document(Cmd::Library),
+            );
+            back.setToolTip(Some(ns_string!("Вернуться к списку линз")));
+            back.setEnabled(idle);
+            text(root, rect(140., 20., w - 345., 24.), &self.name, 16., true);
+        } else {
+            d.back(root, "Настройки");
+            let kind = popup(
+                root,
+                rect(132., 14., 112., 30.),
+                &["Профиль".into(), "Линза".into()],
+                if self.kind == Kind::Profile {
+                    "Профиль"
+                } else {
+                    "Линза"
+                },
+                "Тип документа",
+            );
+            d.bind(&kind, Action::Document(Cmd::Kind(0)));
+            let names = self.names(self.kind);
+            let select = popup(
+                root,
+                rect(253., 14., w - 454., 30.),
+                &names,
+                &self.name,
+                "Открыть документ",
+            );
+            d.bind(&select, Action::Document(Cmd::Select(0)));
+            kind.setEnabled(idle);
+            select.setEnabled(idle);
+        }
         d.icon(
             root,
             rect(w - 192., 14., 37., 31.),
@@ -609,6 +665,7 @@ impl Documents {
             "Проверить текст в RevMux, затем записать файл · ⌘S"
         )));
         let layer = match self.doc.as_ref().map(|p| p.source.as_str()).unwrap_or("") {
+            "" if self.doc.as_ref().is_some_and(Prompt::is_new) => "Новая линза",
             "" => "Документ",
             "builtin" => "Встроенный",
             "project" => "Проект",
