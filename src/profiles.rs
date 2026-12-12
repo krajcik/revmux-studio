@@ -315,7 +315,7 @@ impl Runner {
         if self.executor.is_empty()
             || [&self.executor, &self.model, &self.effort]
                 .iter()
-                .any(|s| s.chars().any(char::is_whitespace))
+                .any(|s| s.chars().any(|c| c.is_whitespace() || c.is_control()))
             || self.executor.contains([':', '/'])
             || self.model.contains(':')
         {
@@ -446,6 +446,7 @@ impl Catalog {
             {
                 return Err("Недопустимый исполнитель или уровень усилия.".into());
             }
+            r.specification()?;
         }
         Ok(())
     }

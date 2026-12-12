@@ -20,6 +20,24 @@ const PROFILE: &str = "---\r\n# сохранить комментарий\r\ndes
 const LENS: &str = "---\ndescription: проверка\n---\nТекст {{WORKDIR}}";
 
 #[test]
+fn raw_prompt_and_form_reject_control_characters_in_model_names() {
+    let (_tmp, target) = setup();
+    let c = target.load().unwrap();
+    let original = c.prompt(Kind::Profile, "focused").unwrap();
+    let text = "---\nmodel: \"codex/bad\\u001bname\"\nagents: [{name: review, lenses: [bugs]}]\n---\nReview.";
+    assert!(c.save_prompt(&original, "broken", text).is_err());
+    let mut form = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "focused")
+        .unwrap()
+        .clone();
+    form.runner.model = "bad\u{1b}name".to_string();
+    assert!(c.save("focused", &form).is_err());
+    assert!(fs::read_dir(&target.config_dir).unwrap().next().is_none());
+}
+
+#[test]
 fn clone_and_override_both_kinds_in_each_layer() {
     let (tmp, user) = setup();
     let project_dir = tmp.path().canonicalize().unwrap().join("project");
