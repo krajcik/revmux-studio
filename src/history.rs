@@ -22,8 +22,8 @@ fn discover(root: &Path, depth: usize, paths: &mut BTreeSet<PathBuf>) {
     if tasks.is_dir() && tasks.canonicalize().as_ref().ok() == Some(&tasks) {
         paths.insert(tasks);
     }
-    // Only look under the known workspace containers. Never walk a checkout or the home directory.
-    if depth == 0 || root.join(".git").exists() {
+    // Workspace containers can themselves be Git repositories with nested projects.
+    if depth == 0 {
         return;
     }
     if let Ok(entries) = root.read_dir() {
@@ -417,6 +417,19 @@ mod tests {
         assert!(h.paths.contains(&home));
         assert!(h.file.is_none());
     }
+    #[test]
+    fn nested_projects_are_found_even_inside_a_git_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let hub = home.join("GolandProjects/team");
+        fs::create_dir_all(hub.join(".git")).unwrap();
+        let root = hub.join("services/api/.revmux/tasks");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(hub.join("vendor/api/.revmux/tasks")).unwrap();
+        let history = History::open(Some(&home), &[]);
+        assert_eq!(history.paths, BTreeSet::from([root]));
+    }
+
     #[test]
     fn stale_results_do_not_cross_round_start_times() {
         let mut r = Run::default();
