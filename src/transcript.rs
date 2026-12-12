@@ -20,7 +20,16 @@ const HIDDEN: &str = "[скрыто]";
 pub struct Transcript {
     selection: Filter,
     stamps: Vec<(u64, u64, u64, i64, i64)>,
-    text: String,
+    entries: Vec<Entry>,
+    clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub at: String,
+    pub author: String,
+    pub kind: String,
+    pub body: String,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -163,7 +172,12 @@ fn public(s: &str) -> String {
     {
         return HIDDEN.into();
     }
-    normalized.chars().take(2400).collect()
+    s.trim()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .take(2400)
+        .collect()
 }
 
 fn progress(s: &str) -> String {
@@ -232,25 +246,47 @@ fn findings(v: &Value, group: Option<&str>) -> String {
                     continue;
                 }
             }
-            let fields: Vec<_> = ["title", "body", "verdict", "reason", "fix"]
-                .into_iter()
-                .filter_map(|k| f[k].as_str())
-                .filter(|s| !s.is_empty())
-                .map(public)
-                .collect();
+            let mut fields = Vec::new();
+            for (key, label) in [
+                ("title", ""),
+                ("file", "Файл: "),
+                ("severity", "Важность: "),
+                ("body", ""),
+                ("verdict", "Вердикт: "),
+                ("reason", "Обоснование: "),
+                ("fix", "Исправление: "),
+            ] {
+                let value = field(f, key);
+                if value.is_empty() {
+                    continue;
+                }
+                let mut line = format!("{label}{}", public(value));
+                if key == "file"
+                    && let Some(n) = f["line"].as_u64().filter(|n| *n > 0)
+                {
+                    line.push_str(&format!(":{n}"));
+                    if let Some(end) = f["end_line"].as_u64().filter(|end| *end > n) {
+                        line.push_str(&format!("-{end}"));
+                    }
+                }
+                fields.push(line);
+            }
             if !fields.is_empty() {
-                lines.push(fields.join(" — "));
+                lines.push(fields.join("\n"));
             }
         }
     }
     if lines.is_empty() && v["findings"].as_array().is_some_and(Vec::is_empty) {
         return "Замечаний нет".into();
     }
-    lines.join("\n")
+    lines.join("\n\n")
 }
 
 fn stamp_at(v: &Value) -> &str {
-    let at = field(v, "at");
+    let at = v["at"]
+        .as_str()
+        .or_else(|| v["timestamp"].as_str())
+        .unwrap_or_default();
     if !at.is_empty()
         && at.len() <= 40
         && at
@@ -259,12 +295,12 @@ fn stamp_at(v: &Value) -> &str {
     {
         at
     } else {
-        "—"
+        ""
     }
 }
 
-fn events(rows: &[u8], filter: &Filter, clipped: bool) -> (String, bool) {
-    let mut out = String::new();
+fn events(rows: &[u8], filter: &Filter, clipped: bool) -> (Vec<Entry>, bool) {
+    let mut out = Vec::new();
     let mut results = false;
     let mut stage = String::new();
     for v in records(rows) {
@@ -325,14 +361,19 @@ fn events(rows: &[u8], filter: &Filter, clipped: bool) -> (String, bool) {
                     && !details.is_empty();
                 details
             }
-            _ => public(text),
+            _ => reply(text),
         };
         let who = if who.is_empty() {
             "RevMux".into()
         } else {
             public(who)
         };
-        out.push_str(&format!("{}  {}  {}  {}\n", stamp_at(&v), who, label, body));
+        out.push(Entry {
+            at: stamp_at(&v).into(),
+            author: who,
+            kind: label.into(),
+            body,
+        });
     }
     (out, results)
 }
@@ -349,18 +390,32 @@ fn reply(s: &str) -> String {
             .map(|v| findings(&v, None))
             .unwrap_or_default();
     }
+    if trimmed.starts_with('[') && serde_json::from_str::<Value>(trimmed).is_ok() {
+        return String::new();
+    }
     public(trimmed)
 }
 
-fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
+fn responses(rows: &[u8], whole: bool, clipped: bool, name: &str, out: &mut Vec<Entry>) {
+    let mut push = |at: &str, body: String| {
+        if !body.is_empty() {
+            out.push(Entry {
+                at: at.into(),
+                author: public(name),
+                kind: "Ответ участника".into(),
+                body,
+            });
+        }
+    };
     if whole
         && let Ok(v) = serde_json::from_slice::<Value>(rows)
         && v.as_object().is_some_and(|object| object.len() == 1)
         && v["findings"].is_array()
     {
-        return findings(&v, None);
+        push(stamp_at(&v), findings(&v, None));
+        return;
     }
-    let mut out = Vec::new();
+    let mut partial_at = String::new();
     let mut step = None;
     // A clipped step may start inside a credential or a hidden block.
     let mut first_step_clipped = clipped;
@@ -381,10 +436,11 @@ fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
                 deltas.clear();
                 step = index;
             }
+            stamp_at(&v).clone_into(&mut partial_at);
             deltas.push_str(field(update, "text_delta"));
             if field(update, "state") == "DONE" {
                 if !first_step_clipped {
-                    out.push(reply(&deltas));
+                    push(&partial_at, reply(&deltas));
                 }
                 first_step_clipped = false;
                 deltas.clear();
@@ -394,31 +450,29 @@ fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
         if field(&v, "event") == "result"
             && let Some(s) = v.pointer("/result/response").and_then(Value::as_str)
         {
-            out.push(reply(s));
+            push(stamp_at(&v), reply(s));
         }
         match field(&v, "type") {
             "item.completed" if v["item"]["type"] == "agent_message" => {
-                out.push(reply(field(&v["item"], "text")))
+                push(stamp_at(&v), reply(field(&v["item"], "text")))
             }
             "assistant" if v["message"]["role"] == "assistant" => {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "text" {
-                        out.push(reply(field(block, "text")));
+                        push(stamp_at(&v), reply(field(block, "text")));
                     }
                 }
             }
             "text" if v["part"]["type"] == "text" && v["part"]["synthetic"] != true => {
-                out.push(reply(field(&v["part"], "text")))
+                push(stamp_at(&v), reply(field(&v["part"], "text")))
             }
             _ => {}
         }
     }
     // Complete JSONL records can report an active answer. Withhold its unfinished word.
     if !first_step_clipped && let Some(end) = deltas.rfind(char::is_whitespace) {
-        out.push(reply(&deltas[..end]));
+        push(&partial_at, reply(&deltas[..end]));
     }
-    out.retain(|s| !s.is_empty());
-    out.join("\n")
 }
 
 impl Transcript {
@@ -434,6 +488,39 @@ impl Transcript {
     }
 
     pub fn read_filtered(&mut self, dir: &Path, filter: &Filter) -> Result<String, String> {
+        self.refresh(dir, filter)?;
+        let mut out = String::new();
+        if self.clipped {
+            out.push_str("…\n");
+        }
+        for entry in &self.entries {
+            if matches!(entry.kind.as_str(), "Итог этапа" | "Ответ участника")
+            {
+                out.push_str(&format!(
+                    "\n{} · {}\n{}\n",
+                    entry.author, entry.kind, entry.body
+                ));
+            } else {
+                let at = if entry.at.is_empty() {
+                    "—"
+                } else {
+                    &entry.at
+                };
+                out.push_str(&format!(
+                    "{at}  {}  {}  {}\n",
+                    entry.author, entry.kind, entry.body
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn entries(&mut self, dir: &Path, filter: &Filter) -> Result<Vec<Entry>, String> {
+        self.refresh(dir, filter)?;
+        Ok(self.entries.clone())
+    }
+
+    fn refresh(&mut self, dir: &Path, filter: &Filter) -> Result<(), String> {
         if !filter.valid() {
             return Err("Недопустимое имя участника.".into());
         }
@@ -474,9 +561,10 @@ impl Transcript {
             files.push(file);
         }
         if stamps == self.stamps && &self.selection == filter {
-            return Ok(self.text.clone());
+            return Ok(());
         }
-        let mut out = String::new();
+        let mut out = Vec::new();
+        let mut clipped = false;
         let mut has_results = false;
         for ((path, file), stamp) in paths.iter().zip(files).zip(&stamps) {
             let Some(mut file) = file else {
@@ -501,38 +589,53 @@ impl Transcript {
             };
             if path == "events.jsonl" {
                 (out, has_results) = events(rows, filter, start != 0);
-                if start != 0 {
-                    out.insert_str(0, "…\n");
+                clipped = start != 0;
+            } else if stage {
+                if let Ok(v) = serde_json::from_slice(rows) {
+                    let body = findings(&v, name.strip_prefix("verify "));
+                    if !body.is_empty() {
+                        out.push(Entry {
+                            at: stamp_at(&v).into(),
+                            author: public(name),
+                            kind: "Итог этапа".into(),
+                            body,
+                        });
+                    }
                 }
             } else {
-                let details = if stage {
-                    serde_json::from_slice(rows)
-                        .map(|v| findings(&v, name.strip_prefix("verify ")))
-                        .unwrap_or_default()
-                } else {
-                    responses(rows, start == 0 && path.ends_with(".log"), start != 0)
-                };
-                if !details.is_empty() {
-                    out.push_str(&format!(
-                        "\n{} · {}\n{}\n",
-                        public(name),
-                        if stage {
-                            "Итог этапа"
-                        } else {
-                            "Ответ участника"
-                        },
-                        details
-                    ));
-                }
+                responses(
+                    rows,
+                    start == 0 && path.ends_with(".log"),
+                    start != 0,
+                    name,
+                    &mut out,
+                );
             }
         }
-        if out.len() > DISPLAY {
-            let cut = out.ceil_char_boundary(out.len() - DISPLAY);
-            out.replace_range(..cut, "…\n");
+        // Keep the newest text, including the tail of a single large findings snapshot.
+        let mut remaining = DISPLAY - "…\n".len();
+        let mut keep = out.len();
+        for entry in out.iter_mut().rev() {
+            let header = entry.at.len().max("—".len()) + entry.author.len() + entry.kind.len() + 7;
+            if remaining < header {
+                clipped = true;
+                break;
+            }
+            keep -= 1;
+            remaining -= header;
+            if entry.body.len() > remaining {
+                let cut = entry.body.ceil_char_boundary(entry.body.len() - remaining);
+                entry.body.drain(..cut);
+                clipped = true;
+                break;
+            }
+            remaining -= entry.body.len();
         }
+        out.drain(..keep);
         self.stamps = stamps;
         self.selection.clone_from(filter);
-        self.text.clone_from(&out);
-        Ok(out)
+        self.entries = out;
+        self.clipped = clipped;
+        Ok(())
     }
 }

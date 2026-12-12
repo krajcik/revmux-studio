@@ -445,3 +445,160 @@ fn active_responding_step_updates_between_events() {
             .contains("Читаю файл. Проверяю тип.")
     );
 }
+
+#[test]
+fn entries_keep_event_metadata_and_decoded_messages_across_refreshes() {
+    use revmux_mac::transcript::Entry;
+
+    let dir = tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let mut reader = Transcript::default();
+    record(
+        &events,
+        json!({"kind":"stage","stage":"find","at":"10:11:12"}),
+    );
+    let message = "Проверяю «вход» и \"роль\".\nПуть C:\\src";
+    record(
+        &events,
+        json!({"kind":"agent_activity","agent":"Поиск","text":message}),
+    );
+    record(&events, json!({"kind":"stage","stage":"verify"}));
+    record(
+        &events,
+        json!({"kind":"agent_progress","agent":"verify src","text":"run_command cargo PRIVATE"}),
+    );
+    let mut entries = reader.entries(dir.path(), &Filter::All).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(
+        entries[0],
+        Entry {
+            at: "10:11:12".into(),
+            author: "find".into(),
+            kind: "Этап".into(),
+            body: "".into()
+        }
+    );
+    assert_eq!(
+        entries[1],
+        Entry {
+            at: "".into(),
+            author: "Поиск".into(),
+            kind: "Сообщение".into(),
+            body: message.into()
+        }
+    );
+    assert_eq!(
+        (&entries[2].author, &entries[2].kind),
+        (&String::from("verify"), &String::from("Этап"))
+    );
+    assert_eq!(
+        entries[3],
+        Entry {
+            at: "".into(),
+            author: "verify src".into(),
+            kind: "Действие".into(),
+            body: "cargo".into()
+        }
+    );
+    assert_eq!(
+        reader
+            .entries(dir.path(), &Filter::Stage("verify src".into()))
+            .unwrap(),
+        entries[3..]
+    );
+    assert_eq!(reader.entries(dir.path(), &Filter::All).unwrap(), entries);
+    entries[1].body.clear();
+    assert_eq!(
+        reader.entries(dir.path(), &Filter::All).unwrap()[1].body,
+        message
+    );
+    record(
+        &events,
+        json!({"kind":"agent_done","agent":"verify src","at":"PRIVATE@HOST","text":"Готово"}),
+    );
+    let updated = reader.entries(dir.path(), &Filter::All).unwrap();
+    assert_eq!(updated.len(), 5);
+    assert_eq!(updated[4].at, "");
+    assert_eq!(updated[4].kind, "Завершён");
+    fs::write(&events, "").unwrap();
+    assert!(reader.entries(dir.path(), &Filter::All).unwrap().is_empty());
+}
+
+#[test]
+fn entries_format_findings_and_separate_public_replies() {
+    let dir = tempdir().unwrap();
+    let stages = dir.path().join("stages");
+    let agents = dir.path().join("agents");
+    fs::create_dir(&stages).unwrap();
+    fs::create_dir(&agents).unwrap();
+    let findings = json!({"findings":[{"title":"Первая","body":"Причина\nи следствие","file":"src/я.rs","line":2,"end_line":4,"verdict":"confirmed","reason":"Проверено","fix":"Исправить","prompt":"PRIVATE"},{"title":"Вторая","body":"Bearer\nPRIVATE"}],"system":"PRIVATE"});
+    let expected = "Первая\nФайл: src/я.rs:2-4\nПричина\nи следствие\nВердикт: confirmed\nОбоснование: Проверено\nИсправление: Исправить\n\nВторая\n[скрыто]";
+    fs::write(stages.join("2-synthesized.json"), findings.to_string()).unwrap();
+    let mut reader = Transcript::default();
+    let stage = reader
+        .entries(dir.path(), &Filter::Stage("synthesis".into()))
+        .unwrap();
+    assert_eq!(stage.len(), 1);
+    assert_eq!(
+        (
+            stage[0].at.as_str(),
+            stage[0].author.as_str(),
+            stage[0].kind.as_str(),
+            stage[0].body.as_str()
+        ),
+        ("", "synthesis", "Итог этапа", expected)
+    );
+    let log = agents.join("Анна.jsonl");
+    record(
+        &log,
+        json!({"type":"assistant","timestamp":"2026-12-10T13:00:00Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"PRIVATE"},{"type":"text","text":"Первый ответ\nсо второй строкой"}]}}),
+    );
+    record(
+        &log,
+        json!({"event":"result","result":{"response":findings.to_string()}}),
+    );
+    record(
+        &log,
+        json!({"event":"result","result":{"response":"{\"type\":\"system\",\"text\":\"PRIVATE\"}"}}),
+    );
+    let entries = reader
+        .entries(dir.path(), &Filter::Agent("Анна".into()))
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.author == "Анна" && e.kind == "Ответ участника")
+    );
+    assert_eq!(entries[0].at, "2026-12-10T13:00:00Z");
+    assert_eq!(entries[0].body, "Первый ответ\nсо второй строкой");
+    assert_eq!(entries[1].body, expected);
+}
+
+#[test]
+fn entries_bound_fields_and_keep_the_recent_utf8_tail_of_a_large_result() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut reader = Transcript::default();
+    record(
+        &path,
+        json!({"kind":"agent_activity","agent":"А","text":"я".repeat(2500)}),
+    );
+    assert_eq!(
+        reader.entries(dir.path(), &Filter::All).unwrap()[0].body,
+        "я".repeat(2400)
+    );
+    let mut findings = vec![json!({"title":"Раннее","body":"☀".repeat(1500)}); 36];
+    findings.push(json!({"title":"Последнее"}));
+    record(
+        &path,
+        json!({"kind":"findings","agent":"Б","findings":findings}),
+    );
+    let entries = reader.entries(dir.path(), &Filter::All).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, "Результат");
+    assert!(entries[0].body.ends_with("\n\nПоследнее"));
+    let text = reader.read_filtered(dir.path(), &Filter::All).unwrap();
+    assert!(text.len() <= 128 * 1024 && text.starts_with("…\n"));
+    assert!(text.contains(&entries[0].body));
+}
