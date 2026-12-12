@@ -16,7 +16,7 @@ struct Loaded {
 }
 
 const INHERIT: &str = "Базовое";
-const AUTO: &str = "Авто";
+const AUTO: &str = "Не задавать модель";
 const ROW: f64 = 55.;
 
 pub struct Editor {
@@ -44,8 +44,8 @@ struct Form {
 }
 
 struct Assignment {
-    inherited: Option<Runner>,
-    original: String,
+    inherited: bool,
+    original: Runner,
     executor: Id<NSPopUpButton>,
     model: Id<NSPopUpButton>,
     effort: Id<NSPopUpButton>,
@@ -96,18 +96,9 @@ impl Discovery {
         fallback(c, executor)
     }
 
-    fn effort_choices(&self, c: &Catalog, r: &Runner) -> Vec<String> {
-        let Some(model) = self
-            .live(&r.executor)
-            .and_then(|list| list.iter().find(|m| m.id == r.model))
-        else {
-            return c.efforts.clone();
-        };
-        c.efforts
-            .iter()
-            .filter(|v| model.efforts.contains(v))
-            .cloned()
-            .collect()
+    fn model(&self, r: &Runner, base: Option<&Runner>) -> Option<&Model> {
+        let id = effective_model(r, base);
+        self.live(&r.executor)?.iter().find(|m| m.id == id)
     }
 }
 
@@ -132,23 +123,110 @@ fn fallback(c: &Catalog, executor: &str) -> Vec<String> {
     names
 }
 
+fn effective_model<'a>(r: &'a Runner, base: Option<&'a Runner>) -> &'a str {
+    if r.model.is_empty()
+        && let Some(b) = base.filter(|b| b.executor == r.executor)
+    {
+        &b.model
+    } else {
+        &r.model
+    }
+}
+
+fn effective_effort<'a>(r: &'a Runner, base: Option<&'a Runner>) -> &'a str {
+    if r.effort.is_empty() {
+        base.map_or("", |b| &b.effort)
+    } else {
+        &r.effort
+    }
+}
+
+fn supports(model: Option<&Model>, effort: &str) -> bool {
+    effort.is_empty() || model.is_none_or(|m| m.efforts.iter().any(|e| e == effort))
+}
+
+fn adjust_effort(r: &mut Runner, model: Option<&Model>, base: Option<&Runner>) {
+    if !supports(model, &r.effort) && supports(model, base.map_or("", |b| &b.effort)) {
+        r.effort.clear();
+    }
+}
+
+fn effort_issue(discovery: &Discovery, p: &Profile, saved: &Profile) -> Option<String> {
+    let check = |name: &str,
+                 r: &Runner,
+                 base: Option<&Runner>,
+                 old: Option<&Runner>,
+                 old_base: Option<&Runner>| {
+        let model = effective_model(r, base);
+        let effort = effective_effort(r, base);
+        if old.is_some_and(|o| {
+            r == o
+                && model == effective_model(o, old_base)
+                && effort == effective_effort(o, old_base)
+        }) || supports(discovery.model(r, base), effort)
+        {
+            return None;
+        }
+        Some(format!(
+            "{name}: модель {model} не поддерживает усилие {effort}. Измените усилие или модель."
+        ))
+    };
+    check("Профиль", &p.runner, None, Some(&saved.runner), None).or_else(|| {
+        let roles = p.agents.iter().enumerate().map(|(i, a)| {
+            let previous = saved
+                .agents
+                .iter()
+                .find(|old| old.name == a.name)
+                .or_else(|| saved.agents.get(i));
+            (
+                a.name.as_str(),
+                &a.runner,
+                previous.and_then(|a| a.runner.as_ref()),
+            )
+        });
+        roles
+            .chain([
+                ("Синтез", &p.synthesis, saved.synthesis.as_ref()),
+                ("Проверка", &p.verify, saved.verify.as_ref()),
+            ])
+            .find_map(|(name, row, previous)| {
+                check(
+                    name,
+                    row.as_ref()?,
+                    Some(&p.runner),
+                    previous,
+                    Some(&saved.runner),
+                )
+            })
+    })
+}
+
+// The empty value is a menu command. Its visible title can also be a real model ID.
+fn label_empty(menu: &NSPopUpButton, label: &str, selected: bool) {
+    if let Some(item) = menu.itemWithTitle(ns_string!("")) {
+        item.setTag(1);
+        item.setTitle(&NSString::from_str(label));
+        if selected {
+            menu.selectItem(Some(&item));
+        }
+    }
+}
+
+fn menu_value(menu: &NSPopUpButton) -> String {
+    menu.selectedItem()
+        .filter(|item| item.tag() != 1)
+        .map(|item| item.title().to_string())
+        .unwrap_or_default()
+}
+
 impl Assignment {
     fn read(&self) -> Option<Runner> {
-        let executor = selected(&self.executor);
-        let effort = selected(&self.effort);
         let current = Runner {
-            executor,
-            model: match selected(&self.model) {
-                s if s == AUTO => String::new(),
-                s => s,
-            },
-            effort: if effort == AUTO || effort == INHERIT {
-                String::new()
-            } else {
-                effort
-            },
+            executor: selected(&self.executor),
+            model: menu_value(&self.model),
+            effort: menu_value(&self.effort),
         };
-        (self.inherited.as_ref() != Some(&current)).then_some(current)
+        (!self.inherited || current != self.original).then_some(current)
     }
 
     fn draw(
@@ -157,7 +235,7 @@ impl Assignment {
         (catalog, discovery): (&Catalog, &Discovery),
         index: usize,
         name: &str,
-        runner: &Runner,
+        (runner, base): (&Runner, Option<&Runner>),
         area: NSRect,
     ) -> Self {
         let x = area.origin.x;
@@ -173,20 +251,21 @@ impl Assignment {
         );
         d.bind(&executor, Action::ChangeRunner(index));
         let mut names = discovery.names(catalog, harness);
-        let found = runner.model.is_empty() || names.contains(&runner.model);
-        let current = if runner.model.is_empty() {
-            AUTO
-        } else {
-            &runner.model
+        let id = effective_model(runner, base);
+        let found = id.is_empty() || names.iter().any(|m| m == id);
+        let implicit_model = match base.filter(|b| b.executor == *harness) {
+            Some(b) if !b.model.is_empty() => format!("Из профиля · {}", b.model),
+            _ => AUTO.to_string(),
         };
-        names.push(AUTO.into());
+        names.push(String::new());
         let model = popup(
             parent,
             rect(x + 141., y, w - 253., 27.),
             &names,
-            current,
+            &runner.model,
             &format!("{name}, модель"),
         );
+        label_empty(&model, &implicit_model, runner.model.is_empty());
         d.bind(&model, Action::ChangeRunner(index));
         let origin = if discovery.live(harness).is_some() {
             if found {
@@ -200,27 +279,51 @@ impl Assignment {
             "Загружаю каталог исполнителя. Пока показаны модели из профилей"
         };
         model.setToolTip(Some(&NSString::from_str(&format!(
-            "{origin} · {harness} · {current}"
+            "{origin} · {harness} · {}",
+            selected(&model)
         ))));
-        let implicit = if index == 0 { AUTO } else { INHERIT };
-        let mut efforts = vec![implicit.to_string()];
-        efforts.extend(discovery.effort_choices(catalog, runner));
-        let level = if runner.effort.is_empty() {
-            implicit
-        } else {
-            &runner.effort
-        };
+        let known = discovery.model(runner, base);
+        let inherited_effort = base.map_or("", |b| b.effort.as_str());
+        let mut efforts: Vec<_> = catalog
+            .efforts
+            .iter()
+            .filter(|e| supports(known, e))
+            .cloned()
+            .collect();
+        let implicit_allowed = supports(known, inherited_effort);
+        if implicit_allowed {
+            efforts.insert(0, String::new());
+        }
         let effort = popup(
             parent,
             rect(x + w - 106., y, 106., 27.),
             &efforts,
-            level,
+            &runner.effort,
             &format!("{name}, усилие"),
         );
+        let implicit = match base {
+            Some(_) if !inherited_effort.is_empty() => format!("{INHERIT} · {inherited_effort}"),
+            Some(_) => INHERIT.into(),
+            None => "Авто".into(),
+        };
+        label_empty(&effort, &implicit, runner.effort.is_empty());
+        let level = effective_effort(runner, base);
+        if !supports(known, level)
+            && let Some(item) = effort.selectedItem()
+        {
+            effort.setAutoenablesItems(false);
+            item.setEnabled(false);
+            effort.setToolTip(Some(&NSString::from_str(&format!(
+                "Модель не поддерживает усилие {level}"
+            ))));
+        } else {
+            effort.setToolTip(Some(ns_string!("Выберите усилие для модели")));
+        }
+        d.bind(&effort, Action::ChangeRunner(index));
 
         Self {
-            inherited: None,
-            original: harness.clone(),
+            inherited: false,
+            original: runner.clone(),
             executor,
             model,
             effort,
@@ -268,10 +371,23 @@ impl Editor {
         Some(self.catalog.as_ref().ok()?.tasks_dir.clone())
     }
 
-    fn dirty(&self) -> bool {
+    pub fn dirty(&self) -> bool {
         self.draft
             .as_ref()
             .is_some_and(|p| self.catalog.as_ref().is_ok_and(|c| !c.profiles.contains(p)))
+    }
+
+    pub fn discard_draft(&mut self) {
+        if let (Ok(c), Some(p)) = (&self.catalog, &self.draft) {
+            self.draft = c
+                .profiles
+                .iter()
+                .find(|saved| saved.name == p.name)
+                .cloned();
+        }
+        self.form = None;
+        self.expanded = None;
+        self.note.clear();
     }
 
     pub fn confirm_discard(&self, mtm: MainThreadMarker) -> bool {
@@ -299,21 +415,6 @@ impl Editor {
             p.runner = r;
         }
         if let (Some(idx), Some(row)) = (self.expanded, &mut form.extra) {
-            if row.read().is_none()
-                && let Some(prev) = &mut row.inherited
-                && prev.model != p.runner.model
-            {
-                prev.model = p.runner.model.clone();
-                let title = NSString::from_str(if prev.model.is_empty() {
-                    AUTO
-                } else {
-                    &prev.model
-                });
-                if row.model.itemWithTitle(&title).is_none() {
-                    row.model.addItemWithTitle(&title);
-                }
-                row.model.selectItemWithTitle(&title);
-            }
             match idx {
                 1 => p.synthesis = row.read(),
                 2 => p.verify = row.read(),
@@ -377,6 +478,9 @@ impl Editor {
         };
         if p == saved {
             return self.note.clone();
+        }
+        if let Some(message) = effort_issue(&self.discovery, p, saved) {
+            return message;
         }
         let mut parts = Vec::new();
         if saved.runner != p.runner {
@@ -513,6 +617,7 @@ impl Editor {
                 .unwrap_or_default();
             match action {
                 Action::Reload => {
+                    self.discard_draft();
                     self.discovery.completed.clear();
                     self.begin(name, "", || Ok(()));
                 }
@@ -546,6 +651,12 @@ impl Editor {
             return Ok(());
         };
         let name = p.name.clone();
+        if matches!(action, Action::Save | Action::Copy)
+            && let Some(saved) = c.profiles.iter().find(|o| o.name == name)
+            && let Some(message) = effort_issue(&self.discovery, p, saved)
+        {
+            return Err(message);
+        }
         match action {
             Action::Advanced => {
                 self.advanced = !self.advanced;
@@ -577,10 +688,11 @@ impl Editor {
                         f.extra.as_ref()
                     }
                 });
-                if let Some(r) = runner {
-                    if previous.is_none_or(|v| v.original != r.executor) {
-                        r.model = if r.executor == base.executor && idx != 0 {
-                            base.model
+                if let (Some(r), Some(previous)) = (runner, previous) {
+                    let base = (idx != 0).then_some(&base);
+                    if previous.original.executor != r.executor {
+                        r.model = if base.is_some_and(|b| b.executor == r.executor) {
+                            String::new()
                         } else {
                             self.discovery
                                 .names(c, &r.executor)
@@ -589,10 +701,10 @@ impl Editor {
                                 .unwrap_or_default()
                         };
                     }
-                    if !r.effort.is_empty()
-                        && !self.discovery.effort_choices(c, r).contains(&r.effort)
+                    if previous.original.executor != r.executor
+                        || previous.original.model != r.model
                     {
-                        r.effort.clear();
+                        adjust_effort(r, self.discovery.model(r, base), base);
                     }
                 }
             }
@@ -763,13 +875,11 @@ fn detail_label(r: Option<&Runner>) -> &str {
 }
 
 fn role_model(r: &Runner, base: &Runner) -> String {
-    if r.executor == base.executor && r.model.is_empty() && !base.model.is_empty() {
-        return format!("{}  ·  {}", base.executor, base.model);
-    }
-    if r.model.is_empty() {
+    let model = effective_model(r, Some(base));
+    if model.is_empty() {
         r.executor.clone()
     } else {
-        format!("{}  ·  {}", r.executor, r.model)
+        format!("{}  ·  {model}", r.executor)
     }
 }
 
@@ -855,7 +965,7 @@ impl Editor {
             c.profiles
                 .iter()
                 .find(|p| p.name == c.default_profile)
-                .map(|p| role_model(&p.runner, &p.runner))
+                .map(|p| runner_name(&p.runner))
                 .unwrap_or_else(|| "Выберите доступный профиль".into())
         };
         d.icon(
@@ -1033,11 +1143,9 @@ impl Editor {
             base: {
                 group(&pane, rect(30., 6., panel, 79.));
                 let title = if self.discovery.live(&p.runner.executor).is_some() {
-                    "Модель профиля"
-                } else if self.discovery.completed.contains_key(&p.runner.executor) {
-                    "Модель из профилей"
+                    &format!("Модель · каталог {}", p.runner.executor)
                 } else {
-                    "Модель · загрузка…"
+                    "Модель из профилей"
                 };
                 for (x, label) in [
                     (48., "Исполнитель"),
@@ -1052,7 +1160,7 @@ impl Editor {
                     (c, &self.discovery),
                     0,
                     "Профиль",
-                    &p.runner,
+                    (&p.runner, None),
                     rect(46., 41., controls, 27.),
                 )
             },
@@ -1270,26 +1378,121 @@ impl Editor {
                 ))));
                 reset.setEnabled(r.is_some());
                 form.reset = Some(reset);
-                let mut base = p.runner.clone();
-                base.effort.clear();
+                let base = Runner {
+                    executor: p.runner.executor.clone(),
+                    ..Runner::default()
+                };
                 let mut row = Assignment::draw(
                     &pane,
                     d,
                     (c, &self.discovery),
                     idx,
                     name,
-                    r.unwrap_or(&base),
+                    (r.unwrap_or(&base), Some(&p.runner)),
                     rect(46., y + 6., controls - 118., 28.),
                 );
                 // Merely opening an inherited row must not pin its values.
-                if r.is_none() {
-                    row.inherited = Some(base);
-                }
+                row.inherited = r.is_none();
                 form.extra = Some(row);
                 y = top + extra_height;
             }
         }
         self.form = Some(form);
         pane
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runner(executor: &str, model: &str, effort: &str) -> Runner {
+        Runner {
+            executor: executor.into(),
+            model: model.into(),
+            effort: effort.into(),
+        }
+    }
+
+    fn discovery() -> Discovery {
+        let mut d = Discovery::default();
+        for executor in ["codex", "claude"] {
+            d.completed.insert(
+                executor.into(),
+                Ok(vec![Model {
+                    id: "limited".into(),
+                    efforts: vec!["low".into()],
+                }]),
+            );
+        }
+        d
+    }
+
+    #[test]
+    fn inherited_model_limits_effort_without_pinning_it() {
+        let d = discovery();
+        let base = runner("codex", "limited", "low");
+        let r = runner("codex", "", "low");
+        let model = d.model(&r, Some(&base));
+        assert!(supports(model, "low"));
+        assert!(!supports(model, "high"));
+        assert_eq!(role_model(&r, &base), "codex  ·  limited");
+        assert!(r.model.is_empty());
+        assert!(d.model(&runner("claude", "", ""), Some(&base)).is_none());
+    }
+
+    #[test]
+    fn model_change_preserves_effort_or_uses_supported_inheritance() {
+        let d = discovery();
+        let mut r = runner("claude", "limited", "low");
+        let base = runner("codex", "other", "high");
+        let model = d.model(&r, Some(&base));
+        adjust_effort(&mut r, model, Some(&base));
+        assert_eq!(r.effort, "low");
+        r.effort = "high".into();
+        adjust_effort(&mut r, model, Some(&base));
+        assert_eq!(r.effort, "high");
+        adjust_effort(&mut r, None, None);
+        assert_eq!(r.effort, "high");
+        let base = runner("codex", "other", "low");
+        adjust_effort(&mut r, model, Some(&base));
+        assert!(r.effort.is_empty());
+        assert_eq!(effective_effort(&r, Some(&base)), "low");
+    }
+
+    #[test]
+    fn incompatible_change_requires_a_choice_and_preserves_old_profiles() {
+        let d = discovery();
+        let base = runner("codex", "other", "high");
+        let saved = Profile {
+            name: "profile".into(),
+            source: "user".into(),
+            description: String::new(),
+            agents: vec![Agent {
+                name: "review".into(),
+                lenses: vec![],
+                color: String::new(),
+                runner: Some(runner("codex", "", "")),
+            }],
+            synthesis: None,
+            verify: None,
+            runner: base,
+        };
+        let mut p = saved.clone();
+        p.agents[0].runner = Some(runner("claude", "limited", ""));
+        assert!(effort_issue(&d, &p, &saved).unwrap().contains("review"));
+        assert!(effort_issue(&Discovery::default(), &p, &saved).is_none());
+        let mut edited_description = p.clone();
+        edited_description.description = "Описание".into();
+        assert!(effort_issue(&d, &edited_description, &p).is_none());
+        p.agents[0].runner.as_mut().unwrap().effort = "low".into();
+        assert!(effort_issue(&d, &p, &saved).is_none());
+        p.verify = Some(runner("codex", "limited", ""));
+        assert!(effort_issue(&d, &p, &saved).unwrap().contains("Проверка"));
+        p.runner.effort = "low".into();
+        assert!(effort_issue(&d, &p, &saved).is_none());
+        let saved = p.clone();
+        p.runner.effort = "high".into();
+        assert!(effort_issue(&d, &p, &saved).unwrap().contains("Проверка"));
     }
 }
