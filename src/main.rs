@@ -1,8 +1,10 @@
+mod display;
 mod documents;
 mod editor;
 use documents::{Cmd, Documents};
 mod journal;
 mod runs;
+mod stats;
 pub mod trend;
 mod ui;
 
@@ -24,6 +26,9 @@ enum Action {
     Theme,
     Edit,
     History,
+    Stats,
+    Insights(stats::Cmd),
+    TaskSummary,
     Texts,
     Library,
     Aliases,
@@ -202,6 +207,7 @@ impl Action {
             Action::Alias(AliasCmd::Adopt(_)) => Action::Alias(AliasCmd::Adopt(index)),
             Action::ChooseDefault(_) => Action::ChooseDefault(index),
             Action::FilterLog(_) => Action::FilterLog(index),
+            Action::Insights(cmd) => Action::Insights(cmd.selected(index)),
             Action::Document(Cmd::Kind(_)) => Action::Document(Cmd::Kind(index)),
             Action::Document(Cmd::Select(_)) => Action::Document(Cmd::Select(index)),
             Action::Document(Cmd::Field(_)) => Action::Document(Cmd::Field(index)),
@@ -363,6 +369,7 @@ enum Page {
     Journal,
     Texts,
     Aliases,
+    Stats,
 }
 
 struct Session {
@@ -371,6 +378,7 @@ struct Session {
 
     editor: Editor,
     runs: Runs,
+    stats: stats::Screen,
     docs: Option<Documents>,
     open_after_save: Option<Action>,
     aliases: Aliases,
@@ -379,7 +387,7 @@ struct Session {
     page: Page,
     back: Page,
     detail: Option<Id<NSView>>,
-    offsets: [f64; 7],
+    offsets: [f64; 8],
 }
 
 impl Session {
@@ -437,14 +445,16 @@ impl Session {
                 roots.push(std::path::absolute(&dir).unwrap_or_else(|_| dir.into()));
             }
         }
+        let persist = roots.is_empty() && target.config_dir == home.join(".config/revmux");
         let editor = Editor::new(target);
-        let runs = Runs::new(roots);
+        let runs = Runs::new(roots, home, persist);
         Self {
             window,
             root,
 
             editor,
             runs,
+            stats: stats::Screen::default(),
             docs: None,
             open_after_save: None,
             aliases: Aliases::default(),
@@ -453,7 +463,7 @@ impl Session {
             page: Page::Home,
             back: Page::Home,
             detail: None,
-            offsets: [0.; 7],
+            offsets: [0.; 8],
         }
     }
 
@@ -580,7 +590,7 @@ impl Session {
                 self.page = if self.page == Page::Journal {
                     self.journal = None;
                     Page::Run
-                } else if self.page == Page::Run {
+                } else if matches!(self.page, Page::Run | Page::Stats) {
                     self.back
                 } else {
                     Page::Home
@@ -605,6 +615,17 @@ impl Session {
                 }
             }
             Action::History => self.page = Page::History,
+            Action::Stats => {
+                self.back = self.page;
+                self.page = Page::Stats;
+                self.offsets[Page::Stats as usize] = 0.;
+                self.stats.open(self.runs.filter.clone());
+            }
+            Action::Insights(cmd) => {
+                self.stats.act(cmd, d, &mut self.runs);
+                self.offsets[Page::Stats as usize] = 0.;
+            }
+            Action::TaskSummary => self.runs.task_summary(d),
             Action::Journal => {
                 if let Some(r) = self.runs.current() {
                     self.journal = Some(journal::Journal::new(d.mtm(), r));
@@ -696,6 +717,9 @@ impl Session {
                 self.runs.list(parent, d, w, h, false)
             }
             Page::History => self.runs.list(parent, d, w, h, true),
+            Page::Stats => self
+                .stats
+                .draw(&self.runs, parent, d, w, h, self.back == Page::History),
             Page::Texts => self.docs.as_mut().unwrap().draw(parent, d, w, h),
             Page::Journal => self.journal.as_ref().unwrap().draw(parent, d, w, h),
             Page::Run => self.runs.draw(parent, d, w, h, self.back == Page::History),

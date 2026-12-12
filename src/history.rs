@@ -88,6 +88,8 @@ fn merge_usage(run: &mut Run, source: &Run) {
             s.name == step.name
                 && s.stage == step.stage
                 && s.started_ms == step.started_ms
+                && s.executor == step.executor
+                && s.retries == step.retries
                 && !s.usage.is_empty()
         }) {
             step.usage.clone_from(&old.usage);
@@ -156,6 +158,15 @@ impl History {
     fn combine(&mut self, snap: &mut Snapshot, counts: &HashMap<PathBuf, Run>) {
         let mut changed = false;
         let mut seen = HashSet::new();
+        // A previously live directory can remain in the process monitor after cleanup.
+        snap.runs.retain(|r| {
+            r.state == State::Running
+                || !self.saved.contains_key(&r.dir)
+                || !r
+                    .dir
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        });
         for r in &mut snap.runs {
             seen.insert(r.dir.clone());
             if r.state == State::Running && self.file.is_some() {
@@ -210,9 +221,10 @@ impl History {
         }
         if let Some(file) = &self.file
             && changed
-            && store(file, &self.saved).is_err()
         {
-            self.error = Some("Не удалось сохранить статистику в папке RevMux Studio.".into());
+            self.error = store(file, &self.saved)
+                .err()
+                .map(|_| "Не удалось сохранить статистику в папке RevMux Studio.".into());
         }
         if let Some(e) = &self.error {
             snap.warnings.push(e.clone());
@@ -238,7 +250,12 @@ pub fn observe(
         let mut lookup = CodexUsage::new(codex);
         while let Ok(mut batch) = work.recv() {
             lookup.enrich(&mut batch);
-            if done.send(batch).is_err() {
+            let retry: Vec<_> = batch
+                .iter()
+                .filter(|r| lookup.retryable(&r.dir))
+                .map(|r| r.dir.clone())
+                .collect();
+            if done.send((batch, retry)).is_err() {
                 break;
             }
         }
@@ -247,6 +264,7 @@ pub fn observe(
     let mut monitor = Monitor::default();
     let mut resolved = HashMap::new();
     let mut checked = HashMap::new();
+    let mut transient = HashSet::new();
     let signature = |r: &Run| {
         (
             r.metrics.started_ms,
@@ -273,10 +291,12 @@ pub fn observe(
                     .is_some_and(|p| history.paths.contains(p))
             });
         }
-        for batch in receive.try_iter() {
+        for (batch, retry) in receive.try_iter() {
             for r in batch {
+                transient.remove(&r.dir);
                 resolved.insert(r.dir.clone(), r);
             }
+            transient.extend(retry);
         }
         history.combine(&mut snap, &resolved);
         let now = Instant::now();
@@ -294,6 +314,8 @@ pub fn observe(
                             *key != signature(r)
                                 || r.state == State::Running
                                     && when.elapsed() >= Duration::from_secs(3)
+                                || transient.contains(&r.dir)
+                                    && when.elapsed() >= Duration::from_secs(15)
                         })
             })
             .take(6)
@@ -379,6 +401,11 @@ mod tests {
         assert_eq!(past.runs.len(), 1);
         assert!(past.runs[0].archived_only);
         assert_eq!(past.runs[0].metrics.duration_ms, Some(332));
+        let mut from_monitor = snapshot.clone();
+        reopened.combine(&mut from_monitor, &HashMap::new());
+        assert_eq!(from_monitor.runs.len(), 1);
+        assert!(from_monitor.runs[0].archived_only);
+        fs::create_dir_all(&dir).unwrap();
         reopened.combine(&mut snapshot, &HashMap::new());
         assert_eq!(snapshot.runs.len(), 1);
         assert!(!snapshot.runs[0].archived_only);

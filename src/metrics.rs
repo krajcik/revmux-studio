@@ -31,6 +31,8 @@ pub struct Step {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub model: String,
+    #[serde(default)]
+    pub total_only: bool,
     pub input: u64,
     pub cached: u64,
     pub cache_write: u64,

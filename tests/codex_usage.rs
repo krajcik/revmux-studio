@@ -376,3 +376,44 @@ fn system_temp_alias_and_database_recovery() {
     f.enrich(&mut busy);
     assert_eq!(f.run.metrics.steps[0].usage[0].total, 15);
 }
+#[test]
+fn exact_thread_preserves_only_total_for_purged_log_and_supports_combined_verification() {
+    let mut f = Fixture::new();
+    let removed = f.root.join("sessions/rollout-purged.jsonl");
+    f.step(
+        "verify",
+        "verify files",
+        "stages/verify-crate-files+other-test.md",
+        "combined",
+    );
+    f.row("exec", START, "combined", &removed);
+    let unsafe_log = f.root.join("sessions/rollout-link.jsonl");
+    symlink(&removed, &unsafe_log).unwrap();
+    f.step("find", "link", "agents/link.md", "link");
+    f.row("exec", START, "link", &unsafe_log);
+    f.sql("ALTER TABLE threads ADD COLUMN tokens_used INTEGER; UPDATE threads SET tokens_used=900,model='gpt-6.3-astra';");
+    f.enrich(&mut CodexUsage::new(f.root.clone()));
+    let s = &f.run.metrics.steps[0];
+    assert_eq!(s.usage.len(), 1);
+    assert!(s.usage[0].total_only);
+    assert_eq!(s.bill().tokens, 900);
+    assert!(s.bill().low < s.bill().high);
+    assert_eq!(s.bill().point_cost(), None);
+    assert!(f.run.metrics.steps[1].usage.is_empty());
+}
+
+#[test]
+fn writes_are_accounted_as_part_of_input_and_invalid_usage_is_not_charged() {
+    let mut f = Fixture::new();
+    for (name, write) in [("valid", 2), ("invalid", 9)] {
+        let log = f.root.join(format!("sessions/rollout-{name}.jsonl"));
+        let mut msg: serde_json::Value = serde_json::from_str(&count(8)).unwrap();
+        msg["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] = write.into();
+        fs::write(&log, msg.to_string()).unwrap();
+        f.step("find", name, &format!("agents/{name}.md"), name);
+        f.row("exec", START, name, &log);
+    }
+    f.enrich(&mut CodexUsage::new(f.root.clone()));
+    assert_eq!(f.run.metrics.steps[0].usage[0].cache_write, 2);
+    assert!(f.run.metrics.steps[1].usage.is_empty());
+}

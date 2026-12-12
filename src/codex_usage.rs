@@ -133,11 +133,14 @@ impl Key {
 }
 
 fn group_matches(group: &str, label: &str) -> bool {
+    // Combined verification files use the first group's basename in the event.
+    let first = group.split('+').next().unwrap_or(group);
     if label.contains('/') {
         return label.split('/').all(safe_label) && group == label.replace('/', "-");
     }
     group == label
-        || group
+        || first == label
+        || first
             .strip_suffix(label)
             .is_some_and(|prefix| prefix.ends_with('-'))
 }
@@ -151,6 +154,10 @@ fn safe_label(name: &str) -> bool {
 }
 
 impl CodexUsage {
+    pub(crate) fn retryable(&self, dir: &Path) -> bool {
+        self.rounds.get(dir).is_some_and(|c| c.retry)
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             root: system_path(&root).into_owned(),
@@ -274,7 +281,7 @@ fn measure(
                 }
             }
             prior.push((i, step));
-            let (path, model) = db.unique(step, prompt)?;
+            let (path, model, total) = db.unique(step, prompt)?;
             let path = system_path(&path).into_owned();
             let relative = path.strip_prefix(root).ok()?;
             let mut parts = relative.components();
@@ -293,7 +300,7 @@ fn measure(
             if !seen.insert(path.clone()) {
                 duplicates.insert(path.clone());
             }
-            Some((path, model))
+            Some((path, model, total))
         })
         .collect();
     if db.retry.get() || !db.stable() {
@@ -305,11 +312,22 @@ fn measure(
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
-            let (path, model) = m?;
+            let (path, model, total) = m?;
             if ambiguous.contains(&i) || duplicates.contains(&path) {
                 return None;
             }
-            let file = regular(&path)?;
+            let file = match try_regular(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && run.metrics.finished => {
+                    return Some(Usage {
+                        model,
+                        total: total?,
+                        total_only: true,
+                        ..Usage::default()
+                    });
+                }
+                Err(_) => return None,
+            };
             let meta = file.metadata().ok()?;
             let stamp = stamp(&meta)?;
             if files.get(&path).is_none_or(|entry| entry.stamp != stamp) {
@@ -349,13 +367,18 @@ fn system_path(path: &Path) -> Cow<'_, Path> {
 }
 
 fn regular(path: &Path) -> Option<File> {
+    try_regular(path).ok()
+}
+
+fn try_regular(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1).then_some(file)
+        .open(path)?;
+    let meta = file.metadata()?;
+    (meta.is_file() && meta.nlink() == 1)
+        .then_some(file)
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
 }
 
 fn last_usage(mut file: File, len: u64) -> Option<Usage> {
@@ -383,9 +406,12 @@ fn last_usage(mut file: File, len: u64) -> Option<Usage> {
         }
         let input = total["input_tokens"].as_u64()?;
         let cached = total["cached_input_tokens"].as_u64()?;
+        let cache_write = total
+            .get("cache_write_input_tokens")
+            .map_or(Some(0), Value::as_u64)?;
         let output = total["output_tokens"].as_u64()?;
         let count = total["total_tokens"].as_u64()?;
-        if cached > input
+        if cached.checked_add(cache_write)? > input
             || input.checked_add(output)? != count
             || total["reasoning_output_tokens"]
                 .as_u64()
@@ -396,6 +422,7 @@ fn last_usage(mut file: File, len: u64) -> Option<Usage> {
         return Some(Usage {
             input,
             cached,
+            cache_write,
             output,
             total: count,
             ..Usage::default()
@@ -537,11 +564,13 @@ impl Db {
         (self.status(rc) == 0).then_some(Statement(stmt))
     }
 
-    fn unique(&self, key: &Key, prompt: &str) -> Option<(PathBuf, String)> {
+    fn unique(&self, key: &Key, prompt: &str) -> Option<(PathBuf, String, Option<u64>)> {
         if self.retry.get() {
             return None;
         }
-        let s = self.prepare(c"SELECT rollout_path,model FROM threads WHERE source COLLATE BINARY='exec' AND created_at_ms BETWEEN ?1 AND ?2 AND trim(first_user_message,?4)=?3 COLLATE BINARY LIMIT 2")?;
+        // Unary + lets SQLite use the narrow creation-time index instead of scanning every exec.
+        let s = self.prepare(c"SELECT rollout_path,model,tokens_used FROM threads WHERE +source COLLATE BINARY='exec' AND created_at_ms BETWEEN ?1 AND ?2 AND trim(first_user_message,?4)=?3 COLLATE BINARY LIMIT 2")
+            .or_else(|| self.prepare(c"SELECT rollout_path,model,NULL FROM threads WHERE +source COLLATE BINARY='exec' AND created_at_ms BETWEEN ?1 AND ?2 AND trim(first_user_message,?4)=?3 COLLATE BINARY LIMIT 2"))?;
         // Bound SQLite text is borrowed until s is finalized, before prompt goes out of scope.
         const SPACE: &str = " \t\n\r\x0b\x0c\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
         unsafe {
@@ -561,6 +590,10 @@ impl Db {
             } // SQLITE_ROW
             let path = PathBuf::from(s.text(0)?);
             let model = s.text(1)?;
+            let total = s
+                .text(2)
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n > 0);
             if model.is_empty()
                 || model.len() > 255
                 || model.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -571,7 +604,7 @@ impl Db {
             {
                 return None;
             } // SQLITE_DONE
-            Some((path, model))
+            Some((path, model, total))
         }
     }
 }

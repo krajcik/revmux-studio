@@ -70,6 +70,11 @@ impl Bill {
     }
 
     fn measured(u: &Usage) -> Option<Self> {
+        if u.total_only && u.total > 0 {
+            let mut b = Self::total(&u.model, u.total);
+            b.reported = 0;
+            return Some(b);
+        }
         if u.total == 0 || u.input.checked_add(u.output)? != u.total {
             return None;
         }
