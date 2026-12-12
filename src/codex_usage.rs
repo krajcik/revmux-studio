@@ -5,11 +5,17 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::{File, OpenOptions},
+    hash::{BuildHasher, RandomState},
     io::{Read, Seek, SeekFrom},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf},
     ptr,
     time::{Duration, Instant, SystemTime},
@@ -31,6 +37,7 @@ pub struct CodexUsage {
 struct Cached {
     started: Option<i64>,
     finished: bool,
+    retry: bool,
     checked: Instant,
     steps: Vec<Option<Key>>,
     usage: Vec<Option<Usage>>,
@@ -63,16 +70,20 @@ impl Key {
         })
     }
 
-    fn prompt(&self, dir: &Path) -> Option<String> {
-        let prompts = dir.join("prompts");
+    fn prompt(&self, dir: &Path, verify_labels: &[&str]) -> Option<String> {
+        if !dir.is_absolute() || dir.components().any(|part| part == Component::ParentDir) {
+            return None;
+        }
+        let prompts = system_path(dir).join("prompts");
         let path = match self.stage.as_str() {
             "find" if safe_label(&self.name) => {
                 prompts.join("agents").join(format!("{}.md", self.name))
             }
             "synthesis" if self.name == "synthesis" => prompts.join("stages/synthesis.md"),
+            "verify" if self.name == "verify" => prompts.join("stages/verify.md"),
             "verify" => {
                 let label = self.name.strip_prefix("verify ")?;
-                if !safe_label(label) {
+                if !label.split('/').all(safe_label) {
                     return None;
                 }
                 let stages = prompts.join("stages");
@@ -92,19 +103,19 @@ impl Key {
                     else {
                         continue;
                     };
-                    if group == label || group.strip_suffix(label).is_some_and(|p| p.ends_with('-'))
-                    {
+                    if group_matches(group, label) {
+                        if verify_labels
+                            .iter()
+                            .any(|other| *other != label && group_matches(group, other))
+                        {
+                            return None;
+                        }
                         matches.push(name);
                     }
                 }
                 let [name] = matches.as_slice() else {
                     return None;
                 };
-                if name != &format!("verify-{label}.md")
-                    && name != &format!("verify-src-{label}.md")
-                {
-                    return None;
-                }
                 stages.join(name)
             }
             _ => return None,
@@ -121,19 +132,28 @@ impl Key {
     }
 }
 
+fn group_matches(group: &str, label: &str) -> bool {
+    if label.contains('/') {
+        return label.split('/').all(safe_label) && group == label.replace('/', "-");
+    }
+    group == label
+        || group
+            .strip_suffix(label)
+            .is_some_and(|prefix| prefix.ends_with('-'))
+}
+
 fn safe_label(name: &str) -> bool {
     !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         && name != "."
         && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
 }
 
 impl CodexUsage {
     pub fn new(root: PathBuf) -> Self {
         Self {
-            root,
+            root: system_path(&root).into_owned(),
             ..Self::default()
         }
     }
@@ -148,9 +168,11 @@ impl CodexUsage {
                     && c.steps == steps
                     && c.finished == run.metrics.finished
             });
-            let throttled =
-                cached.is_some_and(|c| !run.metrics.finished && c.checked.elapsed() < REFRESH);
-            if !(throttled || same && run.metrics.finished) {
+            let reuse = cached.is_some_and(|c| {
+                (same && run.metrics.finished && !c.retry)
+                    || (c.checked.elapsed() < REFRESH && (!run.metrics.finished || same && c.retry))
+            });
+            if !reuse {
                 if cached.is_none() {
                     if self.order.len() == MAX_ROUNDS
                         && let Some(oldest) = self.order.pop_front()
@@ -164,11 +186,14 @@ impl CodexUsage {
                     .remove(&run.dir)
                     .map(|c| c.files)
                     .unwrap_or_default();
-                let usage = if steps.iter().any(Option::is_some) {
-                    let db = db.get_or_insert_with(|| Db::open(&self.root));
-                    measure(db.as_ref(), &self.root, &run.dir, &steps, &mut files)
+                let (usage, retry) = if steps.iter().all(Option::is_none) {
+                    (vec![None; steps.len()], false)
+                } else if let Some(db) = db.get_or_insert_with(|| Db::open(&self.root)).as_ref() {
+                    db.retry.set(false);
+                    let usage = measure(db, &self.root, run, &steps, &mut files);
+                    (usage, db.retry.get())
                 } else {
-                    vec![None; steps.len()]
+                    (vec![None; steps.len()], true)
                 };
                 if run.metrics.finished {
                     files.clear();
@@ -178,6 +203,7 @@ impl CodexUsage {
                     Cached {
                         started: run.metrics.started_ms,
                         finished: run.metrics.finished,
+                        retry,
                         checked: Instant::now(),
                         steps,
                         usage,
@@ -185,13 +211,17 @@ impl CodexUsage {
                     },
                 );
             } else if !same {
-                for step in run
-                    .metrics
-                    .steps
-                    .iter_mut()
-                    .filter(|s| s.executor == "codex")
-                {
+                let cached = &self.rounds[&run.dir];
+                for (i, step) in run.metrics.steps.iter_mut().enumerate() {
+                    if step.executor != "codex" {
+                        continue;
+                    }
                     step.usage.clear();
+                    if cached.started == run.metrics.started_ms
+                        && cached.steps.get(i) == steps.get(i)
+                    {
+                        step.usage.extend(cached.usage[i].iter().cloned());
+                    }
                 }
                 continue;
             }
@@ -210,19 +240,42 @@ impl CodexUsage {
 }
 
 fn measure(
-    db: Option<&Db>,
+    db: &Db,
     root: &Path,
-    dir: &Path,
+    run: &Run,
     steps: &[Option<Key>],
     files: &mut HashMap<PathBuf, Counters>,
 ) -> Vec<Option<Usage>> {
+    let verify_labels: Vec<_> = run
+        .metrics
+        .steps
+        .iter()
+        .filter(|s| s.stage == "verify")
+        .filter_map(|s| s.name.strip_prefix("verify "))
+        .collect();
     let mut seen = HashSet::new();
     let mut duplicates = HashSet::new();
+    let hash = RandomState::new();
+    let mut windows: HashMap<u64, Vec<(usize, &Key)>> = HashMap::new();
+    let mut ambiguous = HashSet::new();
     let matches: Vec<_> = steps
         .iter()
-        .map(|step| {
+        .enumerate()
+        .map(|(i, step)| {
             let step = step.as_ref()?;
-            let (path, model) = db?.unique(step, step.prompt(dir)?.trim())?;
+            let prompt = step.prompt(&run.dir, &verify_labels)?;
+            let prompt = prompt.trim();
+            // A wider window may match two threads while a competing step matches just one.
+            // A hash collision can only suppress a result. SQLite always compares the full text.
+            let prior = windows.entry(hash.hash_one(prompt)).or_default();
+            for &(j, other) in prior.iter() {
+                if other.start <= step.end && step.start <= other.end {
+                    ambiguous.extend([i, j]);
+                }
+            }
+            prior.push((i, step));
+            let (path, model) = db.unique(step, prompt)?;
+            let path = system_path(&path).into_owned();
             let relative = path.strip_prefix(root).ok()?;
             let mut parts = relative.components();
             let tree = parts.next()?;
@@ -243,21 +296,22 @@ fn measure(
             Some((path, model))
         })
         .collect();
+    if db.retry.get() || !db.stable() {
+        db.retry.set(true);
+        return vec![None; steps.len()];
+    }
     files.retain(|p, _| seen.contains(p));
     matches
         .into_iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(i, m)| {
             let (path, model) = m?;
-            if duplicates.contains(&path) {
+            if ambiguous.contains(&i) || duplicates.contains(&path) {
                 return None;
             }
             let file = regular(&path)?;
             let meta = file.metadata().ok()?;
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                return None;
-            }
-            let stamp = (meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?);
+            let stamp = stamp(&meta)?;
             if files.get(&path).is_none_or(|entry| entry.stamp != stamp) {
                 files.insert(
                     path.clone(),
@@ -275,8 +329,23 @@ fn measure(
 }
 
 struct Counters {
-    stamp: (u64, u64, u64, SystemTime),
+    stamp: Stamp,
     usage: Option<Usage>,
+}
+
+type Stamp = (u64, u64, u64, SystemTime);
+
+fn stamp(meta: &std::fs::Metadata) -> Option<Stamp> {
+    Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?))
+}
+
+// macOS exposes these two system directories through aliases under /.
+fn system_path(path: &Path) -> Cow<'_, Path> {
+    if path.starts_with("/tmp") || path.starts_with("/var") {
+        Cow::Owned(Path::new("/private").join(path.strip_prefix("/").unwrap_or(path)))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 fn regular(path: &Path) -> Option<File> {
@@ -285,7 +354,8 @@ fn regular(path: &Path) -> Option<File> {
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some(file)
 }
 
 fn last_usage(mut file: File, len: u64) -> Option<Usage> {
@@ -343,6 +413,7 @@ unsafe extern "C" {
         flags: c_int,
         vfs: *const c_char,
     ) -> c_int;
+    fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
     fn sqlite3_close(db: *mut c_void) -> c_int;
     fn sqlite3_prepare_v2(
         db: *mut c_void,
@@ -364,13 +435,17 @@ unsafe extern "C" {
     fn sqlite3_column_text(stmt: *mut c_void, col: c_int) -> *const u8;
     fn sqlite3_column_bytes(stmt: *mut c_void, col: c_int) -> c_int;
 }
-struct Db(*mut c_void);
+struct Db {
+    handle: *mut c_void,
+    checkpoint: Option<(PathBuf, Stamp)>,
+    retry: Cell<bool>,
+}
 struct Statement(*mut c_void);
 
 impl Drop for Db {
     fn drop(&mut self) {
         unsafe {
-            sqlite3_close(self.0);
+            sqlite3_close(self.handle);
         }
     }
 }
@@ -382,35 +457,90 @@ impl Drop for Statement {
     }
 }
 
+fn no_sidecars(path: &Path) -> bool {
+    ["sqlite-wal", "sqlite-shm"].iter().all(|ext| {
+        path.with_extension(ext)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 impl Db {
     fn open(root: &Path) -> Option<Self> {
-        if !root.is_absolute() {
+        if !root.is_absolute() || root.components().any(|part| part == Component::ParentDir) {
             return None;
         }
         let path = root.join("state_5.sqlite");
+        let file = regular(&path)?;
         let mut header = [0; 20];
-        regular(&path)?.read_exact(&mut header).ok()?;
-        // A WAL reader can create missing sidecars even with SQLITE_OPEN_READONLY.
-        if header[18] == 2 || header[19] == 2 {
-            regular(&root.join("state_5.sqlite-wal"))?;
-            regular(&root.join("state_5.sqlite-shm"))?;
-        }
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut db = ptr::null_mut();
+        (&file).read_exact(&mut header).ok()?;
         // SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW. Extensions are off by default.
-        let rc = unsafe { sqlite3_open_v2(path.as_ptr(), &mut db, 0x0100_0001, ptr::null()) };
-        let db = Self(db);
-        (rc == 0).then_some(db)
+        let mut flags = 0x0100_0001;
+        let mut filename = path.as_os_str().as_bytes().to_vec();
+        let mut checkpoint = None;
+        if header[18] == 2 || header[19] == 2 {
+            if no_sidecars(&path) {
+                // SQLite can create WAL sidecars on a read-only open. Read the checkpoint only
+                // while its inode and contents stay unchanged and no live WAL appears.
+                flags |= 0x40; // SQLITE_OPEN_URI
+                let mut uri = b"file:".to_vec();
+                for b in filename {
+                    match b {
+                        b'%' => uri.extend_from_slice(b"%25"),
+                        b'?' => uri.extend_from_slice(b"%3F"),
+                        b'#' => uri.extend_from_slice(b"%23"),
+                        _ => uri.push(b),
+                    }
+                }
+                uri.extend_from_slice(b"?immutable=1");
+                filename = uri;
+                checkpoint = Some((path, stamp(&file.metadata().ok()?)?));
+            } else {
+                regular(&path.with_extension("sqlite-wal"))?;
+                regular(&path.with_extension("sqlite-shm"))?;
+            }
+        }
+        let filename = CString::new(filename).ok()?;
+        let mut handle = ptr::null_mut();
+        let rc = unsafe { sqlite3_open_v2(filename.as_ptr(), &mut handle, flags, ptr::null()) };
+        let db = Self {
+            handle,
+            checkpoint,
+            retry: Cell::new(false),
+        };
+        (rc == 0 && unsafe { sqlite3_busy_timeout(handle, 50) } == 0 && db.stable()).then_some(db)
+    }
+
+    fn stable(&self) -> bool {
+        self.checkpoint.as_ref().is_none_or(|(path, original)| {
+            no_sidecars(path)
+                && regular(path)
+                    .and_then(|f| stamp(&f.metadata().ok()?))
+                    .as_ref()
+                    == Some(original)
+        })
+    }
+
+    fn status(&self, rc: c_int) -> c_int {
+        // Busy, locked, interrupted, I/O, open and schema-change errors are retryable.
+        if matches!(rc & 0xff, 5 | 6 | 7 | 9 | 10 | 14 | 15 | 17) {
+            self.retry.set(true);
+        }
+        rc
     }
 
     fn prepare(&self, sql: &CStr) -> Option<Statement> {
         let mut stmt = ptr::null_mut();
-        let rc =
-            unsafe { sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
-        (rc == 0).then_some(Statement(stmt))
+        let rc = unsafe {
+            sqlite3_prepare_v2(self.handle, sql.as_ptr(), -1, &mut stmt, ptr::null_mut())
+        };
+        (self.status(rc) == 0).then_some(Statement(stmt))
     }
 
     fn unique(&self, key: &Key, prompt: &str) -> Option<(PathBuf, String)> {
+        if self.retry.get() {
+            return None;
+        }
         let s = self.prepare(c"SELECT rollout_path,model FROM threads WHERE source COLLATE BINARY='exec' AND created_at_ms BETWEEN ?1 AND ?2 AND trim(first_user_message,?4)=?3 COLLATE BINARY LIMIT 2")?;
         // Bound SQLite text is borrowed until s is finalized, before prompt goes out of scope.
         const SPACE: &str = " \t\n\r\x0b\x0c\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
@@ -425,13 +555,20 @@ impl Db {
                     None,
                 ) != 0
                 || sqlite3_bind_text(s.0, 4, SPACE.as_ptr().cast(), SPACE.len() as c_int, None) != 0
-                || sqlite3_step(s.0) != 100
+                || self.status(sqlite3_step(s.0)) != 100
             {
                 return None;
             } // SQLITE_ROW
             let path = PathBuf::from(s.text(0)?);
             let model = s.text(1)?;
-            if !safe_label(&model) || sqlite3_step(s.0) != 101 {
+            if model.is_empty()
+                || model.len() > 255
+                || model.chars().any(|c| c.is_control() || c.is_whitespace())
+                || model.contains('\\')
+                || model.starts_with('/')
+                || model.split('/').any(|v| matches!(v, "" | "." | ".."))
+                || self.status(sqlite3_step(s.0)) != 101
+            {
                 return None;
             } // SQLITE_DONE
             Some((path, model))

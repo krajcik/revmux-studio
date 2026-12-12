@@ -6,12 +6,12 @@ use revmux_mac::{
 use serde_json::json;
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tempfile::{TempDir, tempdir};
+use tempfile::{TempDir, tempdir, tempdir_in};
 
 const START: i64 = 1_800_000_000_000;
 
@@ -23,7 +23,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempdir().unwrap();
+        Self::in_temp(tempdir().unwrap())
+    }
+
+    fn in_temp(tmp: TempDir) -> Self {
         let root = tmp.path().canonicalize().unwrap();
         let dir = root.join("round");
         for sub in ["prompts/agents", "prompts/stages"] {
@@ -69,7 +72,7 @@ impl Fixture {
     fn row(&self, source: &str, time: i64, prompt: &str, path: &Path) {
         let quote = |s: &str| s.replace('\'', "''");
         self.sql(&format!(
-            "INSERT INTO threads VALUES ('{}', {time}, '{}', '{}', 'test-model');",
+            "INSERT INTO threads VALUES ('{}', {time}, '{}', '{}', 'vendor/test-model:1');",
             quote(source),
             quote(prompt),
             quote(path.to_str().unwrap())
@@ -110,10 +113,20 @@ fn exact_prompts_in_parallel_preserve_other_metrics_and_cache_finished_subsets()
     let mut reader = CodexUsage::new(f.root.clone());
     let mut expected = Vec::new();
     for (i, (stage, name, file)) in [
-        ("find", "bugs", "agents/bugs.md"),
+        ("find", "bugs+impl", "agents/bugs+impl.md"),
         ("synthesis", "synthesis", "stages/synthesis.md"),
+        ("verify", "verify", "stages/verify.md"),
+        (
+            "verify",
+            "verify services/db",
+            "stages/verify-services-db.md",
+        ),
         ("verify", "verify profiles", "stages/verify-src-profiles.md"),
-        ("verify", "verify models", "stages/verify-src-models.md"),
+        (
+            "verify",
+            "verify models",
+            "stages/verify-services-db-models.md",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -133,7 +146,7 @@ fn exact_prompts_in_parallel_preserve_other_metrics_and_cache_finished_subsets()
         f.row("exec", START + 8001, &prompt, &path);
         f.row("exec", START, &format!("{prompt} foreign"), &path);
         expected.push(Usage {
-            model: "test-model".into(),
+            model: "vendor/test-model:1".into(),
             input,
             cached: 1,
             output: 5,
@@ -169,6 +182,29 @@ fn collisions_retries_and_ambiguous_files_stay_empty() {
     let separate = f.root.join("sessions/rollout-ui.jsonl");
     fs::write(&separate, count(3)).unwrap();
     f.row("exec", START, "ui", &separate);
+    f.step(
+        "verify",
+        "verify core",
+        "stages/verify-service-db-core.md",
+        "shared",
+    );
+    f.step(
+        "verify",
+        "verify db-core",
+        "stages/verify-service-db-core.md",
+        "shared",
+    );
+    // The earlier step also matches the file suffix but its time window has no thread.
+    let first = f.run.metrics.steps.len() - 2;
+    f.run.metrics.steps[first].started_ms = Some(START - 20_000);
+    f.row("exec", START, "shared", &separate);
+    f.step("find", "wide", "agents/wide.md", "identical");
+    f.step("find", "narrow", "agents/narrow.md", "identical");
+    f.run.metrics.steps.last_mut().unwrap().duration_ms = Some(20);
+    let other = f.root.join("sessions/rollout-wider.jsonl");
+    fs::write(&other, count(9)).unwrap();
+    f.row("exec", START + 10, "identical", &other);
+    f.row("exec", START + 30, "identical", &separate);
     let before = f.run.clone();
     f.enrich(&mut CodexUsage::new(f.root.clone()));
     assert_eq!(f.run, before);
@@ -179,6 +215,11 @@ fn rejects_unsafe_paths_missing_times_and_uncertain_counters() {
     let mut f = Fixture::new();
     let outside = f.root.join("rollout-outside.jsonl");
     fs::write(&outside, count(4)).unwrap();
+    let sibling = f.root.join("sessions-fake/rollout-data.jsonl");
+    fs::create_dir(sibling.parent().unwrap()).unwrap();
+    fs::write(&sibling, count(4)).unwrap();
+    let hardlink = f.root.join("sessions/rollout-hardlink.jsonl");
+    fs::hard_link(&sibling, &hardlink).unwrap();
     symlink(&outside, f.root.join("sessions/rollout-link.jsonl")).unwrap();
     symlink(&f.root, f.root.join("sessions/alias")).unwrap();
     let inside = f.root.join("sessions/rollout-inside.jsonl");
@@ -193,7 +234,8 @@ fn rejects_unsafe_paths_missing_times_and_uncertain_counters() {
     .unwrap();
     for (name, path) in [
         ("outside", outside),
-        ("sibling", f.root.join("sessions-fake/rollout-data.jsonl")),
+        ("sibling", sibling),
+        ("hardlink", hardlink),
         (
             "traversal",
             f.root.join("sessions/../rollout-outside.jsonl"),
@@ -243,6 +285,7 @@ fn active_refresh_is_throttled_and_finishing_reads_final_counter() {
     f.enrich(&mut reader);
     assert_eq!(f.run.metrics.steps[0].usage[0].total, 6);
     fs::write(&path, count(8)).unwrap();
+    f.step("find", "new", "agents/new.md", "new prompt");
     f.enrich(&mut reader);
     assert_eq!(f.run.metrics.steps[0].usage[0].total, 6);
     f.run.metrics.finished = true;
@@ -269,4 +312,67 @@ fn caches_completed_misses_without_blocking_other_rounds() {
     f.run = first.clone();
     f.enrich(&mut reader);
     assert_eq!(f.run, first);
+}
+
+#[test]
+fn closed_wal_database_stays_unchanged() {
+    let mut f = Fixture::new();
+    let path = f.root.join("sessions/rollout-closed.jsonl");
+    f.step("find", "bugs", "agents/bugs.md", "bugs");
+    f.row("exec", START, "bugs", &path);
+    fs::write(path, count(4)).unwrap();
+    f.sql("PRAGMA journal_mode=WAL;");
+    let wal = f.root.join("state_5.sqlite-wal");
+    let shm = f.root.join("state_5.sqlite-shm");
+    assert!(!wal.exists() && !shm.exists());
+    let before = fs::read(f.root.join("state_5.sqlite")).unwrap();
+    f.enrich(&mut CodexUsage::new(f.root.clone()));
+    assert_eq!(f.run.metrics.steps[0].usage[0].total, 9);
+    assert_eq!(fs::read(f.root.join("state_5.sqlite")).unwrap(), before);
+    assert!(!wal.exists() && !shm.exists());
+}
+
+#[test]
+fn system_temp_alias_and_database_recovery() {
+    let mut f = Fixture::in_temp(tempdir_in("/tmp").unwrap());
+    let alias = Path::new("/").join(f.root.strip_prefix("/private").unwrap());
+    let path = alias.join("sessions/rollout-recovered.jsonl");
+    f.run.dir = alias.join("round");
+    f.step("find", "docs+tests", "agents/docs+tests.md", "recovered");
+    f.row("exec", START, "recovered", &path);
+    fs::write(path, count(10)).unwrap();
+    let db = f.root.join("state_5.sqlite");
+    let offline = f.root.join("offline.sqlite");
+    fs::rename(&db, &offline).unwrap();
+    let mut reader = CodexUsage::new(alias.clone());
+    f.enrich(&mut reader);
+    assert!(f.run.metrics.steps[0].usage.is_empty());
+    fs::rename(offline, db).unwrap();
+    let mut lock = Command::new("/usr/bin/sqlite3")
+        .current_dir(&f.root)
+        .arg("state_5.sqlite")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = lock.stdin.take().unwrap();
+    input
+        .write_all(b"BEGIN EXCLUSIVE;\n.print locked\n")
+        .unwrap();
+    let ready = BufReader::new(lock.stdout.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready, "locked");
+    let mut busy = CodexUsage::new(alias);
+    f.enrich(&mut busy);
+    assert!(f.run.metrics.steps[0].usage.is_empty());
+    drop(input);
+    assert!(lock.wait().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(5010));
+    f.enrich(&mut reader);
+    assert_eq!(f.run.metrics.steps[0].usage[0].total, 15);
+    f.enrich(&mut busy);
+    assert_eq!(f.run.metrics.steps[0].usage[0].total, 15);
 }
