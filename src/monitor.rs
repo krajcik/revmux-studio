@@ -1,4 +1,7 @@
 //! Read-only observation of local RevMux rounds.
+mod measure;
+
+use measure::{Events, Report};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -224,7 +227,6 @@ impl Monitor {
             self.listed = Some(Instant::now());
             self.roots = roots.to_vec();
             let archive_warnings = warnings.len();
-            let mut recent = Vec::new();
             let unique: HashSet<_> = roots
                 .iter()
                 .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
@@ -235,7 +237,7 @@ impl Monitor {
                         for file in ["events.jsonl", "manifest.json"] {
                             match fs::symlink_metadata(round.join(file)) {
                                 Ok(m) if m.is_file() => {
-                                    recent.push((m.modified().ok(), round));
+                                    dirs.insert(round);
                                     break;
                                 }
                                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -252,13 +254,6 @@ impl Monitor {
                     }
                 }
             }
-            recent.sort_unstable_by(|a, b| b.cmp(a));
-            dirs.extend(
-                recent
-                    .into_iter()
-                    .filter_map(|(_, p)| p.canonicalize().ok())
-                    .take(50),
-            );
             if warnings.len() == archive_warnings {
                 self.rounds
                     .retain(|dir, c| c.seen_live || dirs.contains(dir));
@@ -428,14 +423,26 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn regular(path: &Path) -> io::Result<File> {
+    // Darwin maps its standard temporary directories to /private.
+    let private;
+    let path = if path.starts_with("/var") || path.starts_with("/tmp") {
+        private = Path::new("/private").join(path.strip_prefix("/").unwrap());
+        &private
+    } else {
+        path
+    };
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Ожидался обычный файл"));
     }
     Ok(file)
+}
+
+fn absent(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP)
 }
 
 type Stamp = (u64, u64, i64, i64);
@@ -459,6 +466,10 @@ struct Cached {
     run: Run,
     offset: u64,
     inode: u64,
+    event_metrics: Events,
+    manifest_metrics: Report,
+    reports: [Report; 4],
+    stage_stamps: [Option<Stamp>; 3],
     manifest: Option<Stamp>,
     findings: Option<Stamp>,
     skipping: bool,
@@ -486,6 +497,10 @@ impl Cached {
             },
             offset: 0,
             inode: 0,
+            event_metrics: Events::default(),
+            manifest_metrics: Report::default(),
+            reports: Default::default(),
+            stage_stamps: [None; 3],
             manifest: None,
             findings: None,
             skipping: false,
@@ -499,9 +514,32 @@ impl Cached {
     fn refresh(&mut self, active: Option<bool>, warnings: &mut Vec<String>) {
         let mut failed = false;
         let dir = self.run.dir.clone();
+        let old_events = (self.inode, self.offset);
+        let previous = self.run.state;
         let ev = self.tail(&dir.join("events.jsonl"));
         let mf = json_if_changed(&dir.join("manifest.json"), &mut self.manifest);
         let ff = json_if_changed(&dir.join("findings.json"), &mut self.findings);
+        let mut changed = false;
+        for (i, name) in [
+            "stages/1-found.json",
+            "stages/2-synthesized.json",
+            "stages/3-verified.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            match json_if_changed(&dir.join(name), &mut self.stage_stamps[i]) {
+                Ok(Some(v)) => {
+                    self.reports[i] = Report::read(&v, false);
+                    changed = true;
+                }
+                Err(e) if absent(&e) && self.stage_stamps[i].take().is_some() => {
+                    self.reports[i] = Report::default();
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
         let mut check = |err: io::Error, file: &str| {
             if err.kind() != io::ErrorKind::NotFound {
                 failed = true;
@@ -513,6 +551,8 @@ impl Cached {
         }
         match mf {
             Ok(Some(v)) => {
+                changed = true;
+                self.manifest_metrics = Report::read(&v, true);
                 self.finished = !timestamp(&v, "finished_at").is_empty();
                 if self.finished {
                     self.run.started = timestamp(&v, "started_at").into();
@@ -542,17 +582,31 @@ impl Cached {
                     }
                 }
             }
-            Err(e) => check(e, "manifest.json"),
+            Err(e) => {
+                if absent(&e) && self.manifest.take().is_some() {
+                    self.manifest_metrics = Report::default();
+                    changed = true;
+                }
+                check(e, "manifest.json");
+            }
             _ => {}
         }
         match ff {
             Ok(Some(v)) => {
+                changed = true;
+                self.reports[3] = Report::read(&v, false);
                 self.run.findings = v["findings"].as_array().map(Vec::len);
                 let s = &v["sources"];
                 self.degraded |=
                     s["expected"] != s["reported"] || items(&s["degraded"]).next().is_some();
             }
-            Err(e) => check(e, "findings.json"),
+            Err(e) => {
+                if absent(&e) && self.findings.take().is_some() {
+                    self.reports[3] = Report::default();
+                    changed = true;
+                }
+                check(e, "findings.json");
+            }
             _ => {}
         }
         self.seen_live |= active == Some(true);
@@ -571,6 +625,17 @@ impl Cached {
         } else {
             State::Interrupted
         };
+        if changed || previous != self.run.state || old_events != (self.inode, self.offset) {
+            let mut metrics =
+                self.event_metrics
+                    .measure(&self.reports, &self.manifest_metrics, self.run.state);
+            metrics.lenses = if changed || previous != self.run.state {
+                crate::outcomes::lenses(&dir)
+            } else {
+                std::mem::take(&mut self.run.metrics.lenses)
+            };
+            self.run.metrics = metrics;
+        }
         self.follow = active != Some(false);
     }
 
@@ -636,6 +701,7 @@ impl Cached {
         const WORKING: &str = "Работает";
         const ANSWERING: &str = "Готовит ответ";
         let at = timestamp(v, "at");
+        self.event_metrics.add(v, at);
         if self.run.started.is_empty() {
             self.run.started = at.into();
         }
@@ -937,5 +1003,116 @@ mod tests {
         assert_eq!(c.run.state, State::Interrupted);
         c.refresh(None, &mut vec![]);
         assert_eq!(c.run.state, State::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    #[test]
+    fn live_snapshots_and_manifest_overlay_parallel_steps_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("stages")).unwrap();
+        let mut events = File::create(dir.join("events.jsonl")).unwrap();
+        for event in [
+            json!({"kind":"resolved","at":"1970-01-01T01:00:00.123456+01:00","launch":{
+                "agents":[{"name":"find","runner":"codex/a:high"},{"name":"b","runner":"agy/z"}],
+                "stages":[{"name":"verify","runner":"opencode/provider/model:high"}]}}),
+            json!({"kind":"stage","stage":"find","at":"1969-12-31T20:00:00.124-04:00"}),
+            json!({"kind":"agent_started","agent":"find","at":"1970-01-01T00:00:00.125Z"}),
+            json!({"kind":"agent_started","agent":"b","at":"1970-01-01T00:00:00.130Z"}),
+            json!({"kind":"agent_retried","agent":"find","at":"1970-01-01T00:00:00.140Z"}),
+            json!({"kind":"agent_started","agent":"find","at":"1970-01-01T00:00:00.145Z"}),
+            json!({"kind":"agent_state","agent":"find","text":"model: actual"}),
+            json!({"kind":"agent_done","agent":"b","at":"1970-01-01T00:00:00.150Z"}),
+            json!({"kind":"agent_done","agent":"find","at":"1970-01-01T00:00:00.160Z"}),
+            json!({"kind":"stage","stage":"verify","at":"1970-01-01T00:00:00.170Z"}),
+            json!({"kind":"agent_started","agent":"verify src/a","at":"1970-01-01T00:00:00.175Z"}),
+            json!({"kind":"agent_started","agent":"verify b","at":"1970-01-01T00:00:00.178Z"}),
+        ] {
+            writeln!(events, "{event}").unwrap();
+        }
+        let mut cache = Cached::new(dir.into());
+        cache.refresh(Some(true), &mut vec![]);
+        let m = &cache.run.metrics;
+        assert_eq!(
+            (m.started_ms, m.duration_ms, m.finished, m.retries),
+            (Some(123), None, false, 1)
+        );
+        assert_eq!(m.stages.len(), 2);
+        assert_eq!(m.stages[0].duration_ms, Some(46));
+        assert!(m.stages[0].model.is_empty());
+        assert_eq!((m.steps[0].duration_ms, m.steps[0].retries), (Some(35), 1));
+        assert_eq!(
+            (&*m.steps[0].model, &*m.steps[0].executor),
+            ("actual", "codex")
+        );
+        assert_eq!(m.steps[1].duration_ms, Some(20));
+        assert_eq!(
+            (
+                &*m.steps[2].name,
+                &*m.steps[2].stage,
+                &*m.steps[2].model,
+                &*m.steps[2].executor
+            ),
+            ("verify src/a", "verify", "provider/model", "opencode")
+        );
+        assert_eq!(
+            (m.steps[2].started_ms, m.steps[2].duration_ms),
+            (Some(175), None)
+        );
+
+        let snapshot = json!({"stats":{"tokens":12,"stages":[{"name":"find","duration_ms":42,"tokens":12}]},"sources":{"agents":[{"name":"find","raised":0,"tokens":12,"requested_model":"fallback"}]}});
+        fs::write(dir.join("stages/1-found.json"), snapshot.to_string()).unwrap();
+        fs::write(dir.join("stages/2-synthesized.json"), snapshot.to_string()).unwrap();
+        write!(events, r#"{{"kind":"agent_done","agent":"verify src/a""#).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"finished_at":"2026-02-30T00:00:00Z"}"#,
+        )
+        .unwrap();
+        cache.refresh(Some(true), &mut vec![]);
+        let m = &cache.run.metrics;
+        assert!(!m.finished);
+        assert_eq!(m.tokens, Some(12));
+        assert_eq!(
+            (m.stages[0].duration_ms, m.stages[0].tokens),
+            (Some(42), Some(12))
+        );
+        assert_eq!((m.steps[0].raised, m.steps[0].tokens), (Some(0), Some(12)));
+        assert_eq!(m.steps[0].model, "actual");
+        assert_eq!(m.steps[2].duration_ms, None);
+
+        writeln!(events, r#","at":"1970-01-01T00:00:00.190Z"}}"#).unwrap();
+        writeln!(
+            events,
+            r#"{{"kind":"agent_done","agent":"verify b","at":"1970-01-01T00:00:00.210Z"}}"#
+        )
+        .unwrap();
+        cache.refresh(Some(false), &mut vec![]);
+        let m = &cache.run.metrics;
+        assert_eq!(m.duration_ms, Some(87));
+        assert_eq!(m.stages[1].duration_ms, Some(40));
+        assert_eq!(
+            (m.steps[2].duration_ms, m.steps[3].duration_ms),
+            (Some(15), Some(32))
+        );
+
+        fs::write(dir.join("manifest.json"),json!({"finished_at":"1970-01-01T00:00:00.220Z","duration_ms":0,"tokens":0,"stages":[{"name":"verify","duration_ms":0}],"agents":[{"name":"find","actual_model":"final","tokens":0}]}).to_string()).unwrap();
+        cache.refresh(Some(false), &mut vec![]);
+        let m = cache.run.metrics.clone();
+        assert!(m.finished);
+        assert_eq!(
+            (m.duration_ms, m.tokens, m.stages[1].duration_ms),
+            (Some(0), None, Some(0))
+        );
+        assert_eq!((&*m.steps[0].model, m.steps[0].tokens), ("final", None));
+        assert_eq!(m.steps.len(), 4);
+        cache.refresh(Some(false), &mut vec![]);
+        assert_eq!(cache.run.metrics, m);
     }
 }
