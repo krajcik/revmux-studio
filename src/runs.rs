@@ -135,7 +135,7 @@ impl Runs {
         let Some(name) = path.to_str() else {
             return false;
         };
-        // Use a plain text viewer even when the user registered another JSON handler.
+        // Always open Markdown as plain text.
         #[allow(deprecated)]
         NSWorkspace::sharedWorkspace().openFile_withApplication(
             &NSString::from_str(name),

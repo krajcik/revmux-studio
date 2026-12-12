@@ -86,6 +86,14 @@ impl Journal {
                     self.labels.push(format!("Проверка · {group}"));
                 }
             }
+            // Stage events also create monitor rows. Only roster members have assignments.
+            if a.lenses.is_empty()
+                && a.runner.is_empty()
+                && (matches!(a.name.as_str(), "synthesis" | "verify")
+                    || a.name.starts_with("verify "))
+            {
+                continue;
+            }
             let agent = Filter::Agent(a.name.clone());
             if !agent.valid() || self.filters.contains(&agent) {
                 continue;

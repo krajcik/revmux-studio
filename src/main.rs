@@ -138,6 +138,11 @@ define_class!(
             self.with_session(|s| {
                 let loaded=s.editor.finish(self.mtm());
                 if loaded && let Some(root)=s.editor.project_archive(){s.runs.add_root(root);}
+                if loaded && std::mem::take(&mut s.open_after_save) && s.page==Page::Edit && !s.editor.dirty(){
+                    s.open_documents(self);
+                    s.draw(self);
+                    return;
+                }
                 let changed=s.runs.update();
                 if let Some(docs)=&mut s.docs {
                     if docs.finish(self.mtm()) { s.draw(self); }
@@ -207,6 +212,10 @@ impl Delegate {
         self.with_session(|s| {
             if let Some(docs) = &s.docs {
                 ok = docs.can_leave(self.mtm());
+                if ok {
+                    s.docs = None;
+                    s.page = Page::Edit;
+                }
                 return;
             }
             if s.editor.busy() && s.editor.draft.is_some() {
@@ -336,6 +345,7 @@ struct Session {
     editor: Editor,
     runs: Runs,
     docs: Option<Documents>,
+    open_after_save: bool,
     journal: Option<journal::Journal>,
     page: Page,
     back: Page,
@@ -404,6 +414,7 @@ impl Session {
             editor,
             runs,
             docs: None,
+            open_after_save: false,
             journal: None,
             page: Page::Home,
             back: Page::Home,
@@ -426,19 +437,45 @@ impl Session {
         self.remember_scroll();
     }
 
+    fn open_documents(&mut self, d: &Delegate) {
+        if self.editor.busy() {
+            return;
+        }
+        if self.editor.dirty() {
+            let a = alert(
+                d.mtm(),
+                "Сохранить назначения перед переходом?",
+                "Редактор текстов откроет последнюю записанную версию профиля.",
+            );
+            a.addButtonWithTitle(ns_string!("Сохранить и открыть"));
+            a.addButtonWithTitle(ns_string!("Остаться"));
+            a.addButtonWithTitle(ns_string!("Не сохранять"));
+            match a.runModal() {
+                v if v == NSAlertFirstButtonReturn => {
+                    self.act(d, Action::Save);
+                    self.open_after_save = self.editor.busy();
+                    return;
+                }
+                v if v == NSAlertThirdButtonReturn => self.editor.discard_draft(),
+                _ => return,
+            }
+        }
+        match self.editor.documents(d.mtm()) {
+            Ok(docs) => {
+                self.docs = Some(docs);
+                self.page = Page::Texts;
+            }
+            Err(message) => {
+                alert(d.mtm(), "Редактор текстов", &message).runModal();
+            }
+        }
+    }
+
     fn act(&mut self, d: &Delegate, action: Action) {
         self.capture();
         let old = self.editor.draft.as_ref().map(|p| p.name.clone());
         match action {
-            Action::Texts => match self.editor.documents(d.mtm()) {
-                Ok(docs) => {
-                    self.docs = Some(docs);
-                    self.page = Page::Texts;
-                }
-                Err(message) => {
-                    alert(d.mtm(), "Редактор текстов", &message).runModal();
-                }
-            },
+            Action::Texts => self.open_documents(d),
             Action::Document(cmd) => {
                 if let Some(docs) = &mut self.docs
                     && let Err(message) = docs.act(d.mtm(), cmd)

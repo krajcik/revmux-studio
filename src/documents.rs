@@ -16,12 +16,21 @@ pub enum Cmd {
     Insert,
 }
 
-type Job = JoinHandle<Result<Option<(Catalog, Prompt)>, String>>;
+enum ResultView {
+    Opened(Prompt),
+    Valid,
+    Saved(Box<(Catalog, Prompt)>),
+    NeedReload(String),
+}
+type Job = JoinHandle<Result<ResultView, String>>;
 
 pub struct Documents {
     catalog: Catalog,
     target: Target,
-    doc: Prompt,
+    doc: Option<Prompt>,
+    kind: Kind,
+    name: String,
+    writing: bool,
     view: TextArea,
     job: Option<Job>,
     status: Option<Id<NSTextField>>,
@@ -92,36 +101,120 @@ fn fields(kind: Kind) -> Vec<(&'static str, &'static str)> {
     choices
 }
 
-// AppKit counts text positions in UTF-16, including in Russian text and emoji.
-fn locate(text: &str, key: &str) -> Option<NSRange> {
-    let mut offset = 0;
-    for (line_no, line) in text.split_inclusive('\n').enumerate() {
-        if line_no == 0 && line.trim_end() != "---" || line_no > 0 && line.trim_end() == "---" {
-            break;
+fn front(text: &str) -> Option<&str> {
+    let (first, after) = text.split_once('\n')?;
+    if first.trim_end_matches('\r') != "---" {
+        return None;
+    }
+    let mut end = 0;
+    for line in after.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some(&after[..end]);
         }
-        let parent = key.split('.').next().unwrap_or(key);
-        if line.starts_with(&format!("{parent}:")) {
-            return Some(NSRange::new(offset, parent.len()));
-        }
-        offset += line.encode_utf16().count();
+        end += line.len();
     }
     None
 }
 
+// Byte offset of a top-level key. The editor never reformats an entire header to add a child.
+fn key_offset(text: &str, key: &str) -> Option<usize> {
+    let yaml = front(text)?;
+    let mut offset = text.find('\n')? + 1;
+    for line in yaml.split_inclusive('\n') {
+        if line.starts_with(&format!("{key}:")) {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn nested<'a>(
+    yaml: &'a mut serde_yaml_ng::Value,
+    parent: &str,
+) -> Option<&'a mut serde_yaml_ng::Mapping> {
+    let obj = yaml.get_mut(parent)?;
+    if parent == "agents" {
+        obj.as_sequence_mut()?.first_mut()?.as_mapping_mut()
+    } else {
+        obj.as_mapping_mut()
+    }
+}
+
+fn locate(text: &str, key: &str) -> Option<NSRange> {
+    let (parent, sub) = key.split_once('.').unwrap_or((key, ""));
+    let start = key_offset(text, parent)?;
+    let (pos, len) = if sub.is_empty() {
+        (start, parent.len())
+    } else {
+        let mut yaml = serde_yaml_ng::from_str(front(text)?).ok()?;
+        if !nested(&mut yaml, parent)?.contains_key(sub) {
+            return None;
+        }
+        let stop = text.find('\n')? + 1 + front(text)?.len();
+        let pos = text[start..stop].find(&format!("{sub}:"))? + start;
+        (pos, sub.len())
+    };
+    Some(NSRange::new(text[..pos].encode_utf16().count(), len))
+}
+
+fn child_edit(
+    text: &str,
+    parent: &str,
+    key: &str,
+    value: &str,
+    nl: &str,
+) -> Option<(NSRange, String)> {
+    let start = key_offset(text, parent)? + parent.len() + 1;
+    let mut rest = text[start..].trim_start();
+    if parent == "agents" {
+        rest = rest.strip_prefix(['[', '-'])?.trim_start();
+    }
+    let pos = text.len() - rest.len();
+    let (byte, patch) = if let Some(tail) = rest.strip_prefix('{') {
+        let sep = if tail.trim_start().starts_with('}') {
+            ""
+        } else {
+            ", "
+        };
+        (pos + 1, format!("{key}: {value}{sep}"))
+    } else {
+        let indent = pos - text[..pos].rfind('\n')? - 1;
+        (pos, format!("{key}: {value}{nl}{}", " ".repeat(indent)))
+    };
+    // Verify that the edit adds exactly the requested key even in inline YAML.
+    let mut expected = serde_yaml_ng::from_str(front(text)?).ok()?;
+    let map = nested(&mut expected, parent)?;
+    if map.contains_key(key) {
+        return None;
+    }
+    map.insert(key.into(), serde_yaml_ng::from_str(value).ok()?);
+    let mut next = text.to_owned();
+    next.insert_str(byte, &patch);
+    if serde_yaml_ng::from_str::<serde_yaml_ng::Value>(front(&next)?).ok()? != expected {
+        return None;
+    }
+    Some((NSRange::new(text[..byte].encode_utf16().count(), 0), patch))
+}
+
 fn insertion(text: &str, key: &str, base: &str, lens: &str, caret: usize) -> (NSRange, String) {
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let nl = if text.starts_with("---\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let header = text.starts_with(&format!("---{nl}"));
     if key.starts_with("{{") {
-        let body = if header {
-            text.split_inclusive('\n')
-                .skip(1)
-                .take_while(|l| l.trim_end() != "---")
-                .map(|l| l.encode_utf16().count())
-                .sum::<usize>()
-                + 2 * (3 + nl.len())
-        } else {
-            0
-        };
+        let body = front(text)
+            .map(|yaml| {
+                let mark = 3 + nl.len() + yaml.len();
+                let closing = text[mark..]
+                    .split_inclusive('\n')
+                    .next()
+                    .unwrap_or_default();
+                text[..mark + closing.len()].encode_utf16().count()
+            })
+            .unwrap_or(0);
         let end = text.encode_utf16().count();
         return (
             NSRange::new(
@@ -139,12 +232,31 @@ fn insertion(text: &str, key: &str, base: &str, lens: &str, caret: usize) -> (NS
         return (existing, String::new());
     }
     let spec = serde_json::to_string(base).unwrap_or_default();
+    if let Some((parent, child)) = key.split_once('.')
+        && key_offset(text, parent).is_some()
+    {
+        let value = match child {
+            "color" => "cyan".into(),
+            "name" => "reviewer".into(),
+            "lenses" => format!("[{}]", serde_json::to_string(lens).unwrap_or_default()),
+            _ => spec.clone(),
+        };
+        return child_edit(text, parent, child, &value, nl)
+            .unwrap_or((NSRange::new(0, 0), String::new()));
+    }
     let field = match key.split('.').next() {
         Some("model") => format!("model: {spec}"),
-        Some("agents") => format!(
-            "agents:{nl}  - name: reviewer{nl}    lenses: [{}]",
-            serde_json::to_string(lens).unwrap_or_default()
-        ),
+        Some("agents") => {
+            let optional = match key {
+                "agents.model" => format!("{nl}    model: {spec}"),
+                "agents.color" => format!("{nl}    color: cyan"),
+                _ => String::new(),
+            };
+            format!(
+                "agents:{nl}  - name: reviewer{nl}    lenses: [{}]{optional}",
+                serde_json::to_string(lens).unwrap_or_default()
+            )
+        }
         Some("stages") => format!("stages:{nl}  synthesis: {spec}{nl}  verify: {spec}"),
         _ => "description: \"\"".into(),
     };
@@ -162,16 +274,22 @@ impl Documents {
         target: Target,
         profile: &str,
     ) -> Result<Self, String> {
-        let doc = catalog.prompt(Kind::Profile, profile)?;
+        let request = catalog.clone();
+        let name = profile.to_owned();
+        let job =
+            thread::spawn(move || request.prompt(Kind::Profile, &name).map(ResultView::Opened));
         let view = TextArea::new(mtm, true, "Текст инструкции и заголовок YAML");
-        view.view.setString(&NSString::from_str(&doc.text));
+        view.view.setEditable(false);
         Ok(Self {
             catalog,
             target,
-            doc,
+            doc: None,
+            kind: Kind::Profile,
+            name: profile.into(),
+            writing: false,
             view,
-            job: None,
-            message: String::new(),
+            job: Some(job),
+            message: "Загружаю профиль…".into(),
             status: None,
             error: false,
             field: None,
@@ -183,7 +301,11 @@ impl Documents {
         if self.job.is_some() {
             return;
         }
-        self.message = if self.view.view.string().to_string() == self.doc.text {
+        self.message = if self
+            .doc
+            .as_ref()
+            .is_none_or(|doc| self.view.view.string().to_string() == doc.text)
+        {
             String::new()
         } else {
             "Не сохранено".into()
@@ -197,10 +319,15 @@ impl Documents {
     }
 
     pub fn can_leave(&self, mtm: MainThreadMarker) -> bool {
-        if self.job.is_some() {
+        if self.writing {
+            alert(mtm, "Идёт запись", "Дождитесь результата сохранения.").runModal();
             return false;
         }
-        if self.doc.text == self.view.view.string().to_string() {
+        if self
+            .doc
+            .as_ref()
+            .is_none_or(|doc| doc.text == self.view.view.string().to_string())
+        {
             return true;
         }
         let a = alert(
@@ -228,21 +355,37 @@ impl Documents {
     fn select(&mut self, mtm: MainThreadMarker, kind: Kind, index: usize) -> Result<(), String> {
         let names = self.names(kind);
         let name = names.get(index).ok_or("Нет документов этого типа.")?;
-        if kind == self.doc.kind && *name == self.doc.name || !self.can_leave(mtm) {
+        if (self.doc.is_some() && kind == self.kind && *name == self.name) || !self.can_leave(mtm) {
             return Ok(());
         }
-        let doc = self.catalog.prompt(kind, name)?;
-        self.replace(mtm, doc);
-        self.message.clear();
+        let catalog = self.catalog.clone();
+        let name = name.clone();
+        let switching = kind != self.kind;
+        self.view.view.setEditable(false);
+        self.error = false;
+        self.message = "Читаю документ…".into();
+        self.job = Some(thread::spawn(move || {
+            let mut result = catalog.prompt(kind, &name);
+            if switching && result.is_err() {
+                for next in names.iter().skip(1) {
+                    if let Ok(doc) = catalog.prompt(kind, next) {
+                        result = Ok(doc);
+                        break;
+                    }
+                }
+            }
+            result.map(ResultView::Opened)
+        }));
         Ok(())
     }
 
     fn replace(&mut self, mtm: MainThreadMarker, doc: Prompt) {
-        // Each document owns an independent undo history.
         self.view = TextArea::new(mtm, true, "Текст инструкции и заголовок YAML");
         self.view.view.setString(&NSString::from_str(&doc.text));
         self.view.view.setSelectedRange(NSRange::new(0, 0));
-        self.doc = doc;
+        self.kind = doc.kind;
+        self.name = doc.name.clone();
+        self.doc = Some(doc);
         self.field = None;
         self.error = false;
     }
@@ -257,16 +400,29 @@ impl Documents {
             .unwrap()
             .join()
             .unwrap_or_else(|_| Err("Ошибка проверки документа.".into()));
-        self.view.view.setEditable(true);
+        self.writing = false;
+        self.view.view.setEditable(self.doc.is_some());
         self.error = result.is_err();
         self.message = match result {
-            Ok(Some((catalog, saved))) => {
+            Ok(ResultView::Opened(doc)) => {
+                self.replace(mtm, doc);
+                String::new()
+            }
+            Ok(ResultView::NeedReload(error)) => {
+                self.changed = true;
+                self.doc = None;
+                self.error = true;
+                self.view.view.setEditable(false);
+                format!("Файл записан. Вернитесь в настройки для обновления. {error}")
+            }
+            Ok(ResultView::Saved(result)) => {
+                let (catalog, saved) = *result;
                 self.catalog = catalog;
                 self.replace(mtm, saved);
                 self.changed = true;
                 "Сохранено и проверено в RevMux".into()
             }
-            Ok(None) => "RevMux принял документ. Файл не изменён.".into(),
+            Ok(ResultView::Valid) => "RevMux принял документ. Файл не изменён.".into(),
             Err(e) => e,
         };
         true
@@ -278,15 +434,15 @@ impl Documents {
         }
         match cmd {
             Cmd::Kind(i) => self.select(mtm, if i == 0 { Kind::Profile } else { Kind::Lens }, 0)?,
-            Cmd::Select(i) => self.select(mtm, self.doc.kind, i)?,
+            Cmd::Select(i) => self.select(mtm, self.kind, i)?,
             Cmd::Help => self.field = if self.field.is_none() { Some(0) } else { None },
             Cmd::Field(i) => {
-                if i < fields(self.doc.kind).len() {
+                if i < fields(self.kind).len() {
                     self.field = Some(i);
                 }
             }
             Cmd::Insert => {
-                let choices = fields(self.doc.kind);
+                let choices = fields(self.kind);
                 let (key, _) = choices
                     .get(self.field.unwrap_or(0))
                     .ok_or("Выберите поле.")?;
@@ -295,7 +451,7 @@ impl Documents {
                     .catalog
                     .profiles
                     .iter()
-                    .find(|p| p.name == self.doc.name)
+                    .find(|p| p.name == self.name)
                     .or_else(|| self.catalog.profiles.first())
                     .ok_or("Нет профиля.")?;
                 let r = &base.runner;
@@ -321,6 +477,12 @@ impl Documents {
                     lens,
                     self.view.view.selectedRange().location,
                 );
+                if range.length == 0 && insert.is_empty() {
+                    return Err(
+                        "Не удалось безопасно вставить поле. Проверьте структуру заголовка YAML."
+                            .into(),
+                    );
+                }
                 self.view.view.setSelectedRange(range);
                 if !insert.is_empty() {
                     let edit = NSString::from_str(&insert);
@@ -337,7 +499,7 @@ impl Documents {
                 self.edited();
             }
             Cmd::Copy | Cmd::Save | Cmd::Validate => {
-                let mut name = self.doc.name.clone();
+                let mut name = self.name.clone();
                 if matches!(cmd, Cmd::Copy) {
                     let dialog = alert(
                         mtm,
@@ -358,18 +520,20 @@ impl Documents {
                         return Ok(());
                     }
                     name = input.stringValue().to_string().trim().into();
-                    if name == self.doc.name {
+                    if name == self.name {
                         return Err("Введите другое имя.".into());
                     }
                 }
                 let text = self.view.view.string().to_string();
-                if matches!(cmd, Cmd::Save) && text == self.doc.text {
+                if matches!(cmd, Cmd::Save) && self.doc.as_ref().is_some_and(|doc| text == doc.text)
+                {
                     self.message = "Изменений нет".into();
                     self.error = false;
                     return Ok(());
                 }
+                let original = self.doc.clone().ok_or("Сначала откройте документ.")?;
                 self.view.view.setEditable(false);
-                let original = self.doc.clone();
+                self.writing = !matches!(cmd, Cmd::Validate);
                 let catalog = self.catalog.clone();
                 let target = self.target.clone();
                 self.message = "Проверяю документ…".into();
@@ -377,17 +541,20 @@ impl Documents {
                 self.job = Some(thread::spawn(move || {
                     if matches!(cmd, Cmd::Validate) {
                         catalog.validate_prompt(&original, &name, &text)?;
-                        return Ok(None);
+                        return Ok(ResultView::Valid);
                     }
                     catalog.save_prompt(&original, &name, &text)?;
-                    let updated = target
-                        .load()
-                        .map_err(|e| format!("Файл сохранён. Не удалось обновить список. {e}"))?;
-                    let saved = updated.prompt(original.kind, &name)?;
-                    if saved.text != text {
-                        return Err("Файл изменился после записи. Обновите список.".into());
-                    }
-                    Ok(Some((updated, saved)))
+                    let after = target.load().and_then(|catalog| {
+                        let saved = catalog.prompt(original.kind, &name)?;
+                        if saved.text != text {
+                            return Err("Документ ещё раз изменился после записи.".into());
+                        }
+                        Ok((catalog, saved))
+                    });
+                    Ok(match after {
+                        Ok(pair) => ResultView::Saved(Box::new(pair)),
+                        Err(error) => ResultView::NeedReload(error),
+                    })
                 }));
             }
         }
@@ -397,13 +564,14 @@ impl Documents {
 
 impl Documents {
     pub fn draw(&mut self, root: &NSView, d: &Delegate, w: f64, h: f64) -> Id<NSView> {
-        let enabled = self.job.is_none();
+        let idle = self.job.is_none();
+        let enabled = idle && self.doc.is_some();
         d.back(root, "Настройки");
         let kind = popup(
             root,
             rect(132., 14., 112., 30.),
             &["Профиль".into(), "Линза".into()],
-            if self.doc.kind == Kind::Profile {
+            if self.kind == Kind::Profile {
                 "Профиль"
             } else {
                 "Линза"
@@ -411,17 +579,17 @@ impl Documents {
             "Тип документа",
         );
         d.bind(&kind, Action::Document(Cmd::Kind(0)));
-        let names = self.names(self.doc.kind);
+        let names = self.names(self.kind);
         let select = popup(
             root,
             rect(253., 14., w - 454., 30.),
             &names,
-            &self.doc.name,
+            &self.name,
             "Открыть документ",
         );
         d.bind(&select, Action::Document(Cmd::Select(0)));
-        kind.setEnabled(enabled);
-        select.setEnabled(enabled);
+        kind.setEnabled(idle);
+        select.setEnabled(idle);
         d.icon(
             root,
             rect(w - 192., 14., 37., 31.),
@@ -440,7 +608,8 @@ impl Documents {
         save.setToolTip(Some(ns_string!(
             "Проверить текст в RevMux, затем записать файл · ⌘S"
         )));
-        let layer = match self.doc.source.as_str() {
+        let layer = match self.doc.as_ref().map(|p| p.source.as_str()).unwrap_or("") {
+            "" => "Документ",
             "builtin" => "Встроенный",
             "project" => "Проект",
             _ => "Личный",
@@ -451,12 +620,12 @@ impl Documents {
             .as_ref()
             .map(|p| p.join(".revmux"))
             .unwrap_or_else(|| self.target.config_dir.clone());
-        let sub = if self.doc.kind == Kind::Profile {
+        let sub = if self.kind == Kind::Profile {
             "prompts/profiles"
         } else {
             "lenses"
         };
-        let full = path.join(sub).join(format!("{}.md", self.doc.name));
+        let full = path.join(sub).join(format!("{}.md", self.name));
         let dest = if self.target.project.is_some() {
             "в проект"
         } else {
@@ -484,7 +653,7 @@ impl Documents {
         b.setEnabled(enabled);
         let mut top = 91.;
         if let Some(i) = self.field {
-            let hints = fields(self.doc.kind);
+            let hints = fields(self.kind);
             let (key, explain) = hints[i];
             let list = hints
                 .iter()
@@ -512,7 +681,12 @@ impl Documents {
             );
             insert.setToolTip(Some(&NSString::from_str(explain)));
             insert.setEnabled(enabled);
-            hint(root, rect(25., top + 35., w - 50., 20.), explain);
+            let detail = if key.starts_with("agents.") {
+                format!("Первая роль · {explain}")
+            } else {
+                explain.into()
+            };
+            hint(root, rect(25., top + 35., w - 50., 20.), &detail);
             top += 62.;
         }
         self.view
@@ -555,6 +729,47 @@ impl Documents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_fields_preserve_yaml_and_mixed_newlines() {
+        for (header, key) in [
+            ("stages: {synthesis: codex}", "stages.verify"),
+            ("stages:\n  synthesis: codex", "stages.verify"),
+            (
+                "agents: [{name: первый, lenses: [bugs]}, {name: second, color: cyan}]",
+                "agents.color",
+            ),
+            ("agents:\n- name: первый\n  lenses: [bugs]", "agents.model"),
+        ] {
+            let value = format!("---\n{header}\n---\nТекст\r\n");
+            assert!(locate(&value, key).is_none());
+            let (range, add) = insertion(&value, key, "codex", "bugs", 0);
+            assert!(!add.is_empty(), "{key}");
+            let mut bytes = value.encode_utf16().collect::<Vec<_>>();
+            bytes.splice(range.location..range.location, add.encode_utf16());
+            let updated = String::from_utf16(&bytes).unwrap();
+            assert!(locate(&updated, key).is_some());
+            assert_eq!(updated.matches("---").count(), 2);
+            assert!(updated.ends_with("Текст\r\n"));
+        }
+        let (pos, add) = insertion(
+            "---\nagents: []\n---\nТекст\r\n",
+            "model",
+            "codex",
+            "bugs",
+            0,
+        );
+        assert_eq!(pos.location, 4);
+        assert_eq!(add, "model: \"codex\"\n");
+    }
+
+    #[test]
+    fn variable_insertion_uses_actual_closing_line() {
+        let sample = "---\r\ndescription: X\r\n---\nHello";
+        let start = sample.find("Hello").unwrap();
+        let (at, _) = insertion(sample, "{{GOAL}}", "", "", start);
+        assert_eq!(at.location, start);
+    }
+
     #[test]
     fn add_fields_without_duplicate_headers() {
         let value = "---\r\ndescription: 🛠 Тест\r\nmodel: agy\r\n---\r\nТекст";
