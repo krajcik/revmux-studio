@@ -41,42 +41,37 @@ fn read<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
 #[serde(default)]
 struct Agent {
     name: String,
-    lenses: Vec<String>,
-    raised: u64,
+    lenses: Option<Vec<String>>,
+    raised: Option<u64>,
     degraded: bool,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Roster {
-    agents: Vec<Agent>,
+    agents: Option<Vec<Agent>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Finding {
-    sources: Vec<String>,
-    lenses: Vec<String>,
-    verdict: String,
+    sources: Option<Vec<String>>,
+    lenses: Option<Vec<String>>,
+    verdict: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Report {
-    findings: Vec<Finding>,
-    #[serde(default)]
-    sources: Roster,
-    #[serde(default)]
-    open_questions: Vec<Finding>,
-    #[serde(default)]
-    pre_existing: Vec<Finding>,
-    #[serde(default)]
-    immaterial: Vec<Finding>,
-    #[serde(default)]
-    rejected: Vec<Finding>,
+    sources: Option<Roster>,
+    findings: Option<Vec<Finding>>,
+    open_questions: Option<Vec<Finding>>,
+    pre_existing: Option<Vec<Finding>>,
+    immaterial: Option<Vec<Finding>>,
+    rejected: Option<Vec<Finding>>,
 }
 
 impl Report {
-    fn items(&self) -> impl Iterator<Item = (&Finding, &str)> {
+    fn sections(&self) -> [(&Option<Vec<Finding>>, &'static str); 5] {
         [
             (&self.findings, ""),
             (&self.open_questions, ""),
@@ -84,8 +79,20 @@ impl Report {
             (&self.immaterial, "immaterial"),
             (&self.rejected, "rejected"),
         ]
-        .into_iter()
-        .flat_map(|(items, category)| items.iter().map(move |f| (f, category)))
+    }
+
+    fn load(dir: &Path, name: &str) -> Option<Self> {
+        let doc: Self = read(dir, name)?;
+        doc.sections()
+            .iter()
+            .any(|(items, _)| items.is_some())
+            .then_some(doc)
+    }
+
+    fn items(&self) -> impl Iterator<Item = (&Finding, &str)> {
+        self.sections()
+            .into_iter()
+            .flat_map(|(items, category)| items.iter().flatten().map(move |f| (f, category)))
     }
 }
 
@@ -99,20 +106,36 @@ fn names(list: &[String]) -> Option<Names<'_>> {
     list.iter()
         .map(|s| {
             (!s.is_empty()
-                && s.len() <= 128
-                && s.chars().all(|c| c.is_alphanumeric() || "-_.+".contains(c)))
+                && s.len() <= 255
+                && s.trim() == s
+                && !s.starts_with('.')
+                && !s.contains(['/', '\\'])
+                && !s.chars().any(char::is_control))
             .then_some(s.as_str())
         })
         .collect()
 }
 
+fn lens_key(label: &str) -> String {
+    // Reserve leading '[' for groups; backslash is forbidden in lens names.
+    if label.starts_with('[') {
+        format!("\\{label}")
+    } else {
+        label.to_owned()
+    }
+}
+
 fn key(labels: &Names<'_>) -> Option<String> {
     match labels.len() {
         0 => None,
-        1 => labels.first().map(|s| s.to_string()),
+        1 => labels.first().map(|s| lens_key(s)),
         _ => Some(format!(
             "[{}]",
-            labels.iter().copied().collect::<Vec<_>>().join(" + ")
+            labels
+                .iter()
+                .map(|s| s.replace('+', "\\+"))
+                .collect::<Vec<_>>()
+                .join(" + ")
         )),
     }
 }
@@ -120,11 +143,14 @@ fn key(labels: &Names<'_>) -> Option<String> {
 // A merged record carries the union of its labels. Credit distinct lenses only
 // when every contributing source identifies one lens and explains the union.
 fn attribution(f: &Finding, sources: &Sources<'_>, merged: bool) -> Option<Vec<String>> {
-    let mut labels = names(&f.lenses)?;
-    let agents = names(&f.sources)?;
+    let mut labels = names(f.lenses.as_deref().unwrap_or_default())?;
+    let agents = names(f.sources.as_deref().unwrap_or_default())?;
     if labels.is_empty() {
         for name in &agents {
             labels.extend(sources.get(name)?);
+            if labels.len() > 64 {
+                return None;
+            }
         }
     }
     if merged && agents.len() > 1 && labels.len() > 1 {
@@ -137,7 +163,7 @@ fn attribution(f: &Finding, sources: &Sources<'_>, merged: bool) -> Option<Vec<S
             })
             .collect::<Option<Names<'_>>>();
         if independent.as_ref() == Some(&labels) {
-            return Some(labels.into_iter().map(str::to_owned).collect());
+            return Some(labels.into_iter().map(lens_key).collect());
         }
     }
     key(&labels).map(|k| vec![k])
@@ -153,35 +179,46 @@ fn raised(rows: &mut BTreeMap<String, Lens>, key: String, count: u64) {
 }
 
 pub fn lenses(dir: &Path) -> BTreeMap<String, Lens> {
-    let found = read::<Report>(dir, "stages/1-found.json");
+    let found = Report::load(dir, "stages/1-found.json");
     let result =
-        read::<Report>(dir, "stages/3-verified.json").or_else(|| read(dir, "findings.json"));
-    let mut rows = BTreeMap::new();
-    let manifest;
-    let roster = match found
-        .iter()
-        .chain(&result)
-        .find(|r| !r.sources.agents.is_empty())
+        Report::load(dir, "stages/3-verified.json").or_else(|| Report::load(dir, "findings.json"));
+    let manifest = read::<Roster>(dir, "manifest.json");
+    let mut roster = BTreeMap::new();
+    for r in [
+        result.as_ref().and_then(|r| r.sources.as_ref()),
+        manifest.as_ref(),
+        found.as_ref().and_then(|r| r.sources.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
     {
-        Some(r) => &r.sources,
-        None => {
-            manifest = read::<Roster>(dir, "manifest.json").unwrap_or_default();
-            &manifest
+        for a in r.agents.iter().flatten() {
+            let (agent, count) = roster.entry(a.name.as_str()).or_insert((a, None));
+            if a.lenses.as_ref().is_some_and(|l| !l.is_empty()) {
+                *agent = a;
+            }
+            *count = a.raised.or(*count);
         }
-    };
+    }
+    let mut rows = BTreeMap::new();
     let mut sources = Sources::new();
-    for a in roster.agents.iter().filter(|a| !a.degraded) {
-        if let Some(labels) = names(&a.lenses) {
+    for (name, (a, count)) in roster {
+        let Some(labels) = names(a.lenses.as_deref().unwrap_or_default()) else {
+            continue;
+        };
+        if !a.degraded {
             for label in &labels {
-                rows.entry(label.to_string()).or_default();
+                rows.entry(lens_key(label)).or_default();
             }
             if found.is_none()
-                && a.raised > 0
+                && let Some(n) = count.filter(|&n| n > 0)
                 && let Some(k) = key(&labels)
             {
-                raised(&mut rows, k, a.raised);
+                raised(&mut rows, k, n);
             }
-            sources.insert(&a.name, labels);
+        }
+        if !labels.is_empty() {
+            sources.insert(name, labels);
         }
     }
     if let Some(found) = &found {
@@ -194,20 +231,20 @@ pub fn lenses(dir: &Path) -> BTreeMap<String, Lens> {
     if let Some(result) = &result {
         for (f, category) in result.items() {
             let verdict = if category.is_empty() {
-                f.verdict.as_str()
+                f.verdict.as_deref().unwrap_or_default()
             } else {
                 category
             };
+            let increment: fn(&mut Lens) = match verdict {
+                "confirmed" | "refined" => |r| r.confirmed += 1,
+                "rejected" => |r| r.rejected += 1,
+                "immaterial" => |r| r.immaterial += 1,
+                "pre_existing" => |r| r.pre_existing += 1,
+                "" | "unverified" => |r| r.unverified += 1,
+                _ => continue,
+            };
             for k in attribution(f, &sources, true).into_iter().flatten() {
-                let row = rows.entry(k).or_default();
-                match verdict {
-                    "confirmed" | "refined" => row.confirmed += 1,
-                    "rejected" => row.rejected += 1,
-                    "immaterial" => row.immaterial += 1,
-                    "pre_existing" => row.pre_existing += 1,
-                    "" | "unverified" => row.unverified += 1,
-                    _ => {}
-                }
+                increment(rows.entry(k).or_default());
             }
         }
     }

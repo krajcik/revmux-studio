@@ -118,3 +118,84 @@ fn empty_malformed_oversized_and_linked_inputs_are_ignored() {
     );
     assert!(lenses(dir).is_empty());
 }
+
+#[test]
+fn partial_reports_keep_manifest_counts_and_only_credit_observed_outcomes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let agents = json!([{"name":"code review: 1","lenses":["code quality"],"raised":6},
+        {"name":"failed","lenses":["sanity"],"degraded":true},
+        {"name":"legacy","lenses":null}]);
+    write(dir, "manifest.json", json!({"agents":agents}));
+    write(
+        dir,
+        "findings.json",
+        json!({
+            "sources":{"agents":[{"name":"code review: 1","lenses":["code quality"]}]},
+            "rejected":[{"sources":["code review: 1","failed"],"lenses":null}],
+            "open_questions":[{"lenses":["unknown"],"verdict":"future"}],
+            "pre_existing":null
+        }),
+    );
+    let rows = lenses(dir);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows["code quality"],
+        Lens {
+            raised: 6,
+            rejected: 1,
+            ..Lens::default()
+        }
+    );
+    assert_eq!(
+        rows["sanity"],
+        Lens {
+            rejected: 1,
+            ..Lens::default()
+        }
+    );
+}
+
+#[test]
+fn ambiguous_final_credit_does_not_invent_ambiguous_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("stages")).unwrap();
+    write(
+        dir,
+        "stages/1-found.json",
+        json!({"findings":[
+            {"sources":["pair"],"lenses":["bugs"]},{"sources":["pair"],"lenses":["tests"]}
+        ]}),
+    );
+    fs::write(dir.join("stages/3-verified.json"), "{").unwrap();
+    write(
+        dir,
+        "findings.json",
+        json!({"findings":[
+            {"sources":["pair"],"lenses":["bugs","tests"],"verdict":"confirmed"}
+        ]}),
+    );
+    let rows = lenses(dir);
+    assert_eq!(
+        rows["[bugs + tests]"],
+        Lens {
+            confirmed: 1,
+            ..Lens::default()
+        }
+    );
+    assert_eq!(
+        rows["bugs"],
+        Lens {
+            raised: 1,
+            ..Lens::default()
+        }
+    );
+    assert_eq!(
+        rows["tests"],
+        Lens {
+            raised: 1,
+            ..Lens::default()
+        }
+    );
+}
