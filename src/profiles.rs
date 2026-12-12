@@ -626,7 +626,19 @@ impl Catalog {
             .ok_or(FORMAT)?;
         let mut plain = candidate.clone();
         aliases::assignments(&mut plain, |_, r| r.alias = None);
-        if effective(j, h, &candidate.source)? != plain
+        let resolved = effective(j, h, &candidate.source)?;
+        // Without a profile override a stage prompt can resolve differently after a base change.
+        if data.is_some() {
+            for (key, expected, actual) in [
+                ("synthesis", &mut plain.synthesis, &resolved.synthesis),
+                ("verify", &mut plain.verify, &resolved.verify),
+            ] {
+                if h["stages"][key].as_str().is_none_or(str::is_empty) {
+                    expected.clone_from(actual);
+                }
+            }
+        }
+        if resolved != plain
             || !items(&c["knobs"])?
                 .iter()
                 .any(|v| v["name"] == "profile" && v["value"] == chosen)
@@ -692,9 +704,16 @@ impl Catalog {
         let new = choose(expected.unwrap_or_default(), name)?;
         let document = self.documents.get(name).ok_or(CHANGED)?;
         let inputs = self.check(profile, &document.header, None, Some(&new))?;
-        storage::publish(&dest, &new, expected, open(&dest)?.as_ref(), None, || {
-            self.unchanged(&inputs)
-        })
+        let source = open(&dest)?;
+        let version = source.as_ref().map(stamp).transpose()?;
+        storage::publish(
+            &dest,
+            &new,
+            expected,
+            source.as_ref(),
+            version.as_ref().map(|s| (dest.as_path(), s)),
+            || self.unchanged(&inputs),
+        )
     }
 }
 

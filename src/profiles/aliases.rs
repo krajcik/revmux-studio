@@ -54,7 +54,7 @@ fn slots(p: &Profile) -> impl Iterator<Item = (String, &Runner)> {
 
 fn adopt_matches(h: &Y, slot: &str, r: &Runner, adopt: &Runner) -> bool {
     r.alias.is_none()
-        && explicit(h, slot)
+        && explicit(h, slot).is_some()
         && (r.executor.as_str(), r.model.as_str(), r.effort.as_str())
             == (
                 adopt.executor.as_str(),
@@ -63,22 +63,20 @@ fn adopt_matches(h: &Y, slot: &str, r: &Runner, adopt: &Runner) -> bool {
             )
 }
 
-fn explicit(h: &Y, slot: &str) -> bool {
+fn explicit<'a>(h: &'a Y, slot: &str) -> Option<&'a str> {
     let value = match slot {
-        "base" => return true,
+        "base" => &h["model"],
         "verify" | "synthesis" => &h["stages"][slot],
         _ => {
-            let Some(agent) = h["agents"].as_sequence().and_then(|agents| {
-                agents
-                    .iter()
-                    .find(|a| a["name"].as_str() == slot.strip_prefix("agent/"))
-            }) else {
-                return false;
-            };
+            let name = slot.strip_prefix("agent/")?;
+            let agent = h["agents"]
+                .as_sequence()?
+                .iter()
+                .find(|a| a["name"].as_str() == Some(name))?;
             &agent["model"]
         }
     };
-    value.as_str().is_some_and(|spec| !spec.is_empty())
+    value.as_str().filter(|spec| !spec.is_empty())
 }
 
 fn label(layer: &Path, profile: &str) -> String {
@@ -154,7 +152,7 @@ impl AliasFile {
             assignments(p, |slot, r| {
                 if let Some(alias) = slots.get(slot)
                     && self.aliases.get(alias) == Some(r)
-                    && explicit(h, slot)
+                    && explicit(h, slot).is_some()
                 {
                     r.alias = Some(alias.clone());
                 }
@@ -175,16 +173,20 @@ impl AliasFile {
                 links.insert(slot, alias.clone());
             }
         }
+        self.set_links(layer, &p.name, links);
+        Ok(())
+    }
+
+    fn set_links(&mut self, layer: &Path, name: &str, links: Slots) {
         let profiles = self.links.entry(layer.to_owned()).or_default();
         if links.is_empty() {
-            profiles.remove(&p.name);
+            profiles.remove(name);
         } else {
-            profiles.insert(p.name.clone(), links);
+            profiles.insert(name.into(), links);
         }
         if profiles.is_empty() {
             self.links.remove(layer);
         }
-        Ok(())
     }
 
     fn change(&self, c: &Catalog, changes: &mut Vec<storage::Change>) -> Res<()> {
@@ -193,18 +195,48 @@ impl AliasFile {
         }
         let path = Self::path(&c.target);
         let source = open(&path)?;
+        let guard = source
+            .as_ref()
+            .map(|f| stamp(f).map(|s| (path.clone(), s)))
+            .transpose()?;
         changes.push(storage::Change {
             expected: c.alias_file.raw.clone(),
             source,
             path,
             data: serde_json::to_vec_pretty(self).map_err(|_| FORMAT)?,
-            guard: None,
+            guard,
         });
         Ok(())
     }
 }
 
 impl Catalog {
+    pub(super) fn prompt_aliases(
+        &self,
+        original: &str,
+        name: &str,
+        text: &str,
+        changes: &mut Vec<storage::Change>,
+    ) -> Res<()> {
+        let old = self
+            .profiles
+            .iter()
+            .find(|p| p.name == original)
+            .ok_or(CHANGED)?;
+        let before = &self.documents[original].header;
+        let after = yaml(&header(&mut text.as_bytes())?)?;
+        let links = slots(old)
+            .filter_map(|(slot, r)| {
+                let alias = r.alias.as_ref()?;
+                let spec = explicit(before, &slot)?;
+                (explicit(&after, &slot) == Some(spec)).then(|| (slot, alias.clone()))
+            })
+            .collect();
+        let mut state = self.alias_file.clone();
+        state.set_links(&scope(&self.target)?, name, links);
+        state.change(self, changes)
+    }
+
     pub fn save(&self, original: &str, edited: &Profile) -> Res<()> {
         let mut state = self.alias_file.clone();
         state.record(&scope(&self.target)?, edited)?;

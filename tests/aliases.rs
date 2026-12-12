@@ -205,31 +205,150 @@ fn stale_or_invalid_changes_leave_every_destination_intact() {
     assert!(c.delete_alias("free").is_err());
     user.load().unwrap().delete_alias("free").unwrap();
     assert!(!user.load().unwrap().aliases.contains_key("free"));
+
+    // Saving the observed external edit removes its link even if an editor restores the old bytes.
+    let c = project.load().unwrap();
+    c.save("one", &get(&c, "one")).unwrap();
+    fs::write(&local, &bytes).unwrap();
+    let restored = get(&project.load().unwrap(), "one");
+    assert_eq!(restored.runner.alias, None);
+    assert_eq!(restored.verify, Some(linked(&a.runner)));
 }
 
 #[test]
 fn text_editor_can_remove_a_link_and_release_the_alias() {
     use revmux_mac::profiles::Kind;
     let (_tmp, user, _) = setup();
+    let path = path(&user, "one");
+    fs::write(
+        &path,
+        "---\nmodel: claude\nagents: [{name: bugs, lenses: [bugs]}]\n---\ntext",
+    )
+    .unwrap();
     let c = user.load().unwrap();
     let mut p = get(&c, "one");
-    // The text editor requires UTF-8.
-    let path = path(&user, "one");
-    let bytes = fs::read(&path).unwrap();
-    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    user.load()
-        .unwrap()
-        .save_alias("обычный", &p.runner, None)
-        .unwrap();
+    c.save_alias("обычный", &p.runner, None).unwrap();
     p.runner = linked(&p.runner);
     user.load().unwrap().save("one", &p).unwrap();
     let c = user.load().unwrap();
     let prompt = c.prompt(Kind::Profile, "one").unwrap();
-    let edit = prompt.text.replacen("fixture", "external", 1);
+    let edit = prompt.text.replace("model: claude\n", "");
+    assert_ne!(edit, prompt.text);
     c.save_prompt(&prompt, "one", &edit).unwrap();
     assert!(c.delete_alias("обычный").is_err());
     let c = user.load().unwrap();
     assert!(c.alias_uses("обычный").is_empty());
     c.delete_alias("обычный").unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), edit);
+}
+
+#[test]
+fn changing_linked_base_preserves_stage_prompt_even_if_it_matched_old_base() {
+    let (_tmp, user, _) = setup();
+    let p = path(&user, "stage");
+    fs::write(
+        &p,
+        b"---\nmodel: codex/fixture:medium\nagents: [{name: bugs, lenses: [bugs]}]\n---\nbody",
+    )
+    .unwrap();
+    fs::write(
+        user.config_dir.join("prompts/verify.md"),
+        b"---\nmodel: codex/fixture:medium\n---\nverify",
+    )
+    .unwrap();
+    let c = user.load().unwrap();
+    let old = get(&c, "stage").runner;
+    c.save_alias("обычный", &old, Some(&old)).unwrap();
+    user.load()
+        .unwrap()
+        .save_alias(
+            "обычный",
+            &Runner {
+                model: "replacement".into(),
+                ..old.clone()
+            },
+            None,
+        )
+        .unwrap();
+    let a = get(&user.load().unwrap(), "stage");
+    assert_eq!(a.verify, Some(old));
+    assert!(!fs::read_to_string(p).unwrap().contains("stages:"));
+}
+
+#[test]
+fn markdown_clones_and_overrides_keep_only_unchanged_links() {
+    use revmux_mac::profiles::Kind;
+    let (_tmp, user, project) = setup();
+    let path = path(&user, "one");
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    let c = user.load().unwrap();
+    let old = get(&c, "one").runner;
+    c.save_alias("обычный", &old, Some(&old)).unwrap();
+    let c = user.load().unwrap();
+    let doc = c.prompt(Kind::Profile, "one").unwrap();
+    c.save_prompt(&doc, "copy", &doc.text).unwrap();
+    let c = project.load().unwrap();
+    let doc = c.prompt(Kind::Profile, "copy").unwrap();
+    let new_text = doc.text.replacen("fixture", "different", 1);
+    c.save_prompt(&doc, "copy", &new_text).unwrap();
+    let c = project.load().unwrap();
+    let p = get(&c, "copy");
+    assert_eq!(p.runner.alias, None);
+    assert_eq!(p.agents[1].runner, Some(linked(&old)));
+    assert_eq!(p.verify, Some(linked(&old)));
+    let local = c.prompt(Kind::Profile, "copy").unwrap();
+    c.save_prompt(&local, "copy", &doc.text).unwrap();
+    assert_eq!(get(&project.load().unwrap(), "copy").runner.alias, None);
+    assert_eq!(get(&user.load().unwrap(), "copy").runner, linked(&old));
+}
+
+#[test]
+fn absent_base_stays_inherited_after_adopt() {
+    let (_tmp, user, _) = setup();
+    let p = path(&user, "inherit");
+    let bytes = b"---\nagents: [{name: bugs, lenses: [bugs]}]\n---\nbody";
+    fs::write(&p, bytes).unwrap();
+    let c = user.load().unwrap();
+    let default = get(&c, "inherit").runner;
+    assert!(!c.alias_matches(&default).iter().any(|p| p == "inherit"));
+    c.save_alias("обычный", &default, Some(&default)).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), bytes);
+}
+
+#[test]
+fn alias_update_rejects_permission_change_after_staging() {
+    let (_tmp, mut user, _) = setup();
+    let root = user.config_dir.parent().unwrap().to_owned();
+    user.cli = root.join("cli");
+    fs::write(
+        &user.cli,
+        r#"#!/bin/sh
+if [ -e "${0%/*}/armed" ]; then
+    chmod 600 "$2/.studio-aliases.json" || exit 1
+    rm "${0%/*}/armed" || exit 1
+fi
+exec /opt/homebrew/bin/revmux "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&user.cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let c = user.load().unwrap();
+    let r = get(&c, "one").runner;
+    c.save_alias("one", &r, None).unwrap();
+    let file = user.config_dir.join(".studio-aliases.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let c = user.load().unwrap();
+    let old = fs::read(&file).unwrap();
+    fs::write(root.join("armed"), b"").unwrap();
+    assert!(
+        c.save_alias("two", &r, None)
+            .unwrap_err()
+            .contains("изменились")
+    );
+    assert_eq!(fs::read(&file).unwrap(), old);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

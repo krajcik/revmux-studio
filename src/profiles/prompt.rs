@@ -368,13 +368,16 @@ impl Catalog {
                 return Err(CHANGED.into());
             }
         }
-        storage::publish(
-            &dest,
-            text.as_bytes(),
-            (path == dest).then_some(old.as_slice()),
-            Some(&file),
-            Some((&path, version)),
-            || self.unchanged(&inputs),
-        )
+        let mut changes = vec![storage::Change {
+            expected: (path == dest).then_some(old),
+            path: dest,
+            data: text.as_bytes().to_vec(),
+            source: Some(file),
+            guard: Some((path, version.clone())),
+        }];
+        if original.kind == Kind::Profile {
+            self.prompt_aliases(&original.name, name, text, &mut changes)?;
+        }
+        storage::publish_all(&changes, || self.unchanged(&inputs))
     }
 }
