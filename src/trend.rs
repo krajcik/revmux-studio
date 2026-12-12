@@ -92,7 +92,13 @@ define_class!(
 pub fn draw(parent: &NSView, frame: NSRect, points: &[Point], format: fn(f64) -> String) {
     let w = frame.size.width;
     let h = frame.size.height;
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !frame.origin.x.is_finite()
+        || !frame.origin.y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
         return;
     }
 
@@ -135,6 +141,7 @@ pub fn draw(parent: &NSView, frame: NSRect, points: &[Point], format: fn(f64) ->
         "График тренда: Среднее и Медиана, {samples} из {} интервалов с данными",
         points.len()
     );
+    root.setAccessibilityElement(true);
     root.setAccessibilityLabel(Some(&NSString::from_str(&summary)));
     root.setAccessibilityRoleDescription(Some(&NSString::from_str("график тренда")));
 
@@ -179,7 +186,9 @@ fn draw_empty(parent: &NSView, frame: NSRect) {
     );
     label.setAlignment(NSTextAlignment::Center);
     label.setToolTip(None);
+    root.setAccessibilityElement(true);
     root.setAccessibilityLabel(Some(&NSString::from_str(&format!("График тренда: {msg}"))));
+    root.setAccessibilityRoleDescription(Some(&NSString::from_str("график тренда")));
     parent.addSubview(&root);
 }
 
@@ -416,7 +425,7 @@ fn compute_layout(
     }
 
     let (y_min, y_max) = y_bounds(raw_min, raw_max);
-    let y_mid = (y_min + y_max) * 0.5;
+    let y_mid = y_min * 0.5 + y_max * 0.5;
     let y_texts = [format(y_max), format(y_mid), format(y_min)];
 
     let y_label_w = y_texts
@@ -479,7 +488,17 @@ fn compute_layout(
     };
 
     let map_y = |v: f64| -> f64 {
-        let t = ((v - y_min) / (y_max - y_min)).clamp(0.0, 1.0);
+        let half_span = y_max * 0.5 - y_min * 0.5;
+        let t = if half_span.is_finite() && half_span > 0.0 {
+            let ratio = (v * 0.5 - y_min * 0.5) / half_span;
+            if ratio.is_finite() {
+                ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         plot_bottom - t * plot_h
     };
 
@@ -599,12 +618,23 @@ fn y_bounds(raw_min: f64, raw_max: f64) -> (f64, f64) {
     if raw_max <= 0.0 {
         return (-nice_ceil(-raw_min), 0.0);
     }
-    let span = (raw_max - raw_min).max(1e-9);
-    let step = nice_ceil(span * 0.5);
-    let lo = (raw_min / step).floor() * step;
-    let mut hi = (raw_max / step).ceil() * step;
+    let half_span = (raw_max * 0.5 - raw_min * 0.5).max(1e-9);
+    let step = nice_ceil(half_span);
+    let lo_cand = (raw_min / step).floor() * step;
+    let lo = if lo_cand.is_finite() {
+        lo_cand
+    } else {
+        raw_min
+    };
+    let hi_cand = (raw_max / step).ceil() * step;
+    let mut hi = if hi_cand.is_finite() {
+        hi_cand
+    } else {
+        raw_max
+    };
     if (hi - lo).abs() < f64::EPSILON {
-        hi = lo + step;
+        let next = lo + step;
+        hi = if next.is_finite() { next } else { raw_max };
     }
     (lo, hi)
 }
@@ -641,9 +671,11 @@ fn select_x_labels(
     let label_y = plot_bottom + 8.0;
     let plot_w = (plot_right - plot_left).max(1.0);
 
+    let max_label_w = plot_w.min(96.0);
+    let min_label_w = 24.0_f64.min(max_label_w);
     let widths: Vec<f64> = points
         .iter()
-        .map(|p| (measure(&p.label) + 4.0).clamp(24.0, plot_w.min(96.0)))
+        .map(|p| (measure(&p.label) + 4.0).clamp(min_label_w, max_label_w))
         .collect();
 
     let slot = |i: usize| -> (f64, f64, Align) {
@@ -918,5 +950,29 @@ mod tests {
             "02.12 · Среднее: -12.5, Медиана: 7.5"
         );
         assert!(layout.scene.mean_dots[0].y > layout.scene.median_dots[0].y);
+    }
+
+    #[test]
+    fn narrow_frame_and_extreme_opposite_sign_values_stay_panic_free_and_finite() {
+        let narrow = [pt("01.12", 1, 10.0, 10.0)];
+        let layout = compute_layout(80.0, 200.0, &narrow, fmt, approx_width).unwrap();
+        assert!(layout.scene.mean_dots[0].x.is_finite());
+        assert!(layout.scene.mean_dots[0].y.is_finite());
+
+        for extreme in [
+            [pt("01.12", 1, -1.0e308, 1.0e308)],
+            [pt("01.12", 1, -1.0, 1.7e308)],
+        ] {
+            let layout = compute_layout(600.0, 200.0, &extreme, fmt, approx_width).unwrap();
+            assert!(layout.scene.mean_dots[0].y.is_finite());
+            assert!(layout.scene.median_dots[0].y.is_finite());
+            assert!(layout.scene.mean_dots[0].y > layout.scene.median_dots[0].y);
+            assert!(
+                layout
+                    .y_labels
+                    .iter()
+                    .all(|(_, s)| !s.contains("inf") && !s.contains("NaN"))
+            );
+        }
     }
 }
