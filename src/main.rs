@@ -9,14 +9,18 @@ use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSSize,
     NSString, NSTimer, ns_string,
 };
-use revmux_mac::{monitor::State, profiles::Target};
+use revmux_mac::profiles::Target;
 use runs::Runs;
 use std::{cell::RefCell, path::PathBuf};
 use ui::*;
 
 #[derive(Clone, Copy)]
 enum Action {
-    Tabs,
+    Home,
+    Edit,
+    History,
+    ChooseDefault(usize),
+    ToggleEvents,
     Project,
     Global,
     Reload,
@@ -103,6 +107,10 @@ define_class!(
         fn clicked(&self, sender: &NSControl) {
             let action = self.actions().borrow().get(sender.tag() as usize).copied();
             if let Some(action) = action {
+                let action=if let Some(picker)=sender.downcast_ref::<NSPopUpButton>() {
+                    let index=picker.indexOfSelectedItem() as usize;
+                    match action {Action::Profile(_)=>Action::Profile(index),Action::ChooseDefault(_)=>Action::ChooseDefault(index),other=>other}
+                } else {action};
                 self.with_session(|s| s.act(self, action));
             }
         }
@@ -110,21 +118,19 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _: &NSTimer) {
             self.with_session(|s| {
-                if s.editor.finish(self.mtm()) {
-                    if let Some(root)=s.editor.project_archive(){s.runs.add_root(root);}
-                    if !s.show_runs{s.draw(self);}
-                }
-                if !s.show_runs && !s.editor.busy() { s.editor.indicate(); }
-                if s.runs.update() {
-                    if s.show_runs { s.capture(); s.draw(self); }
-                    else { s.refresh_count(); }
-                }
+                let loaded=s.editor.finish(self.mtm());
+                if loaded && let Some(root)=s.editor.project_archive(){s.runs.add_root(root);}
+                let changed=s.runs.update();
+                if loaded && matches!(s.page,Page::Home|Page::Edit) || changed && s.page!=Page::Edit {
+                    s.remember_scroll();
+                    s.draw(self);
+                } else if s.page==Page::Edit && !s.editor.busy() { s.editor.indicate(); }
             });
         }
 
         #[unsafe(method(saveProfile:))]
         fn save(&self, _: &NSMenuItem) {
-            self.with_session(|s| if !s.show_runs { s.act(self, Action::Save); });
+            self.with_session(|s| if s.page==Page::Edit { s.act(self, Action::Save); });
         }
     }
 );
@@ -215,22 +221,30 @@ fn menu(app: &NSApplication, d: &Delegate) {
     app.setMainMenu(Some(&bar));
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Page {
+    Home,
+    Edit,
+    History,
+    Run,
+}
+
 struct Session {
     window: Id<NSWindow>,
     root: Id<NSView>,
-    tabs: Id<NSSegmentedControl>,
+
     editor: Editor,
     runs: Runs,
-    show_runs: bool,
-    sidebar: Option<Id<NSView>>,
+    page: Page,
+    back: Page,
     detail: Option<Id<NSView>>,
-    offsets: [(f64, f64); 2],
+    offsets: [f64; 4],
 }
 
 impl Session {
     fn new(d: &Delegate) -> Self {
         let mtm = d.mtm();
-        let frame = rect(0., 0., 1010., 720.);
+        let frame = rect(0., 0., 744., 498.);
         // The delegate retains the window. Closing must not consume its retain count.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -246,18 +260,12 @@ impl Session {
         };
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(ns_string!("RevMux Studio"));
-        window.setContentMinSize(NSSize::new(900., 540.));
+        window.setContentMinSize(NSSize::new(660., 415.));
         let root = canvas(mtm, frame);
         window.setContentView(Some(&root));
         window.center();
-        window.setFrameAutosaveName(ns_string!("RevMuxStudioMain"));
+        window.setFrameAutosaveName(ns_string!("RevMuxStudioOverview"));
         window.setDelegate(Some(ProtocolObject::from_ref(d)));
-        let tabs = NSSegmentedControl::new(mtm);
-        tabs.setSegmentCount(2);
-        tabs.setLabel_forSegment(ns_string!("Профили"), 0);
-        tabs.setWidth_forSegment(98., 0);
-        tabs.setWidth_forSegment(115., 1);
-        tabs.setSelectedSegment(0);
         let home = PathBuf::from(std::env::var_os("HOME").expect("macOS home directory"));
         let mut target = Target {
             cli: [
@@ -290,50 +298,52 @@ impl Session {
         Self {
             window,
             root,
-            tabs,
+
             editor,
             runs,
-            show_runs: false,
-            sidebar: None,
+            page: Page::Home,
+            back: Page::Home,
             detail: None,
-            offsets: [(0., 0.); 2],
+            offsets: [0.; 4],
         }
     }
 
-    fn refresh_count(&self) {
-        let n = self
-            .runs
-            .snapshot
-            .runs
-            .iter()
-            .filter(|r| r.state == State::Running)
-            .count();
-        let title = if n > 0 {
-            format!("Запуски ({n})")
-        } else {
-            "Запуски".into()
-        };
-        self.tabs
-            .setLabel_forSegment(&NSString::from_str(&title), 1);
+    fn remember_scroll(&mut self) {
+        if let Some(detail) = &self.detail {
+            self.offsets[self.page as usize] = detail.visibleRect().origin.y;
+        }
     }
 
     fn capture(&mut self) {
         self.window.makeFirstResponder(None);
-        self.editor.capture();
-        if let (Some(side), Some(detail)) = (&self.sidebar, &self.detail) {
-            self.offsets[self.show_runs as usize] =
-                (side.visibleRect().origin.y, detail.visibleRect().origin.y);
+        if self.page == Page::Edit && !self.editor.busy() {
+            self.editor.capture();
         }
+        self.remember_scroll();
     }
 
     fn act(&mut self, d: &Delegate, action: Action) {
         self.capture();
         let old = self.editor.draft.as_ref().map(|p| p.name.clone());
         match action {
-            Action::Tabs => self.show_runs = self.tabs.selectedSegment() == 1,
+            Action::Home => {
+                self.page = if self.page == Page::Run {
+                    self.back
+                } else {
+                    Page::Home
+                };
+            }
+            Action::Edit => {
+                self.editor.resume();
+                self.page = Page::Edit;
+            }
+            Action::History => self.page = Page::History,
+            Action::ToggleEvents => self.runs.events_open = !self.runs.events_open,
             Action::Run(i) => {
                 self.runs.select(i);
-                self.offsets[1].1 = 0.;
+                self.back = self.page;
+                self.page = Page::Run;
+                self.offsets[Page::Run as usize] = 0.;
             }
             Action::Archive => {
                 if let Some(path) = choose_dir(
@@ -360,7 +370,7 @@ impl Session {
                     alert(d.mtm(), "Изменения не применены", &e).runModal();
                 }
                 if old.as_ref() != self.editor.draft.as_ref().map(|p| &p.name) {
-                    self.offsets[0].1 = 0.;
+                    self.offsets[Page::Edit as usize] = 0.;
                 }
             }
         }
@@ -388,43 +398,30 @@ impl Session {
             &NSColor::windowBackgroundColor(),
             0.,
         );
-        fill(
-            parent,
-            rect(0., 0., SIDE, h),
-            &NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.035),
-            0.,
-        );
-        fill(
-            parent,
-            rect(SIDE, 0., 1., h),
-            &NSColor::separatorColor(),
-            0.,
-        );
-        self.tabs.setFrame(rect(12., 17., SIDE - 24., 31.));
-        d.bind(&self.tabs, Action::Tabs);
-        self.refresh_count();
-        parent.addSubview(&self.tabs);
-
-        let (side, detail) = if self.show_runs {
-            self.runs.draw(parent, d, w, h)
-        } else {
-            self.editor.draw(parent, d, w, h)
+        let detail = match self.page {
+            Page::Home => {
+                self.editor.overview(parent, d, w);
+                self.runs.list(parent, d, w, h, false)
+            }
+            Page::History => self.runs.list(parent, d, w, h, true),
+            Page::Run => self.runs.draw(parent, d, w, h, self.back == Page::History),
+            Page::Edit => self.editor.draw(parent, d, w, h),
         };
-        if !self.show_runs && self.editor.busy() {
-            for view in [&**parent, &*side, &*detail] {
+        if self.page == Page::Edit && self.editor.busy() {
+            for view in [&**parent, &*detail] {
                 for item in view.subviews() {
                     if let Some(control) = item.downcast_ref::<NSControl>()
-                        && item.downcast_ref::<NSSegmentedControl>().is_none()
+                        && !matches!(
+                            d.actions().borrow().get(control.tag() as usize),
+                            Some(Action::Home)
+                        )
                     {
                         control.setEnabled(false);
                     }
                 }
             }
         }
-        let (sy, dy) = self.offsets[self.show_runs as usize];
-        side.scrollPoint(NSPoint::new(0., sy));
-        detail.scrollPoint(NSPoint::new(0., dy));
-        self.sidebar = Some(side);
+        detail.scrollPoint(NSPoint::new(0., self.offsets[self.page as usize]));
         self.detail = Some(detail);
     }
 }

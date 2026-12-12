@@ -14,7 +14,7 @@ struct Loaded {
     note: &'static str,
 }
 
-const INHERIT: &str = "По профилю";
+const INHERIT: &str = "Базовое";
 const AUTO: &str = "Авто";
 const ROW: f64 = 55.;
 
@@ -32,7 +32,8 @@ pub struct Editor {
 struct Form {
     base: Assignment,
     description: Option<Id<NSTextField>>,
-    labels: Vec<(usize, Id<NSTextField>)>,
+    labels: Vec<(usize, Id<NSTextField>, Id<NSTextField>)>,
+    reset: Option<Id<NSButton>>,
     reveal: Option<NSRect>,
     extra: Option<Assignment>,
     name: Option<Id<NSTextField>>,
@@ -41,6 +42,7 @@ struct Form {
 }
 
 struct Assignment {
+    inherited: Option<Runner>,
     original: String,
     executor: Id<NSPopUpButton>,
     model: Id<NSComboBox>,
@@ -71,11 +73,8 @@ fn models(c: &Catalog, executor: &str) -> Vec<String> {
 impl Assignment {
     fn read(&self) -> Option<Runner> {
         let executor = selected(&self.executor);
-        if executor == INHERIT {
-            return None;
-        }
         let effort = selected(&self.effort);
-        Some(Runner {
+        let current = Runner {
             executor,
             model: self.model.stringValue().to_string().trim().to_owned(),
             effort: if effort == AUTO || effort == INHERIT {
@@ -83,7 +82,8 @@ impl Assignment {
             } else {
                 effort
             },
-        })
+        };
+        (self.inherited.as_ref() != Some(&current)).then_some(current)
     }
 
     fn draw(
@@ -92,21 +92,17 @@ impl Assignment {
         catalog: &Catalog,
         index: usize,
         name: &str,
-        runner: Option<&Runner>,
+        runner: &Runner,
         area: NSRect,
     ) -> Self {
         let x = area.origin.x;
         let y = area.origin.y;
         let w = area.size.width;
-        let mut executors = catalog.executors.clone();
-        if index != 0 {
-            executors.insert(0, INHERIT.into());
-        }
-        let harness = runner.map_or(INHERIT, |r| r.executor.as_str());
+        let harness = &runner.executor;
         let executor = popup(
             parent,
             rect(x, y, 135., 27.),
-            &executors,
+            &catalog.executors,
             harness,
             &format!("{name}, исполнитель"),
         );
@@ -119,24 +115,22 @@ impl Assignment {
             // Strings are retained by this non-data-source combo box.
             unsafe { model.addItemWithObjectValue(&NSString::from_str(&value)) };
         }
-        model.setStringValue(&NSString::from_str(runner.map_or("", |r| &r.model)));
-        model.setPlaceholderString(Some(if runner.is_some() {
-            ns_string!("Модель исполнителя")
-        } else {
-            ns_string!("Как в профиле")
-        }));
+        model.setStringValue(&NSString::from_str(&runner.model));
+        model.setPlaceholderString(Some(ns_string!("Модель исполнителя")));
         model.setToolTip(Some(ns_string!(
             "Выберите модель из профилей или введите идентификатор"
         )));
-        model.setEnabled(runner.is_some());
+
         model.setAccessibilityLabel(Some(&NSString::from_str(&format!("{name}, модель"))));
         parent.addSubview(&model);
         let implicit = if index == 0 { AUTO } else { INHERIT };
         let mut efforts = vec![implicit.to_string()];
         efforts.extend(catalog.efforts.iter().cloned());
-        let level = runner
-            .filter(|r| !r.effort.is_empty())
-            .map_or(implicit, |r| &r.effort);
+        let level = if runner.effort.is_empty() {
+            implicit
+        } else {
+            &runner.effort
+        };
         let effort = popup(
             parent,
             rect(x + w - 106., y, 106., 27.),
@@ -144,9 +138,10 @@ impl Assignment {
             level,
             &format!("{name}, усилие"),
         );
-        effort.setEnabled(runner.is_some());
+
         Self {
-            original: harness.into(),
+            inherited: None,
+            original: harness.clone(),
             executor,
             model,
             effort,
@@ -196,7 +191,7 @@ impl Editor {
     }
 
     pub fn capture(&mut self) {
-        let (Some(form), Some(p)) = (&self.form, &mut self.draft) else {
+        let (Some(form), Some(p)) = (&mut self.form, &mut self.draft) else {
             return;
         };
         if let Some(field) = &form.description {
@@ -205,7 +200,14 @@ impl Editor {
         if let Some(r) = form.base.read() {
             p.runner = r;
         }
-        if let (Some(idx), Some(row)) = (self.expanded, &form.extra) {
+        if let (Some(idx), Some(row)) = (self.expanded, &mut form.extra) {
+            if row.read().is_none()
+                && let Some(prev) = &mut row.inherited
+                && prev.model != p.runner.model
+            {
+                prev.model = p.runner.model.clone();
+                row.model.setStringValue(&NSString::from_str(&prev.model));
+            }
             match idx {
                 1 => p.synthesis = row.read(),
                 2 => p.verify = row.read(),
@@ -237,14 +239,22 @@ impl Editor {
         };
         let dirty = self.dirty();
         form.save.setEnabled(dirty);
+        form.save
+            .setBezelColor(dirty.then(NSColor::controlAccentColor).as_deref());
         form.status
             .setStringValue(&NSString::from_str(&self.changes()));
-        for (idx, label) in &form.labels {
+        for (idx, label, sub) in &form.labels {
             let runner = match idx {
                 1 => p.synthesis.as_ref(),
                 2 => p.verify.as_ref(),
                 i => p.agents.get(*i - 3).and_then(|a| a.runner.as_ref()),
             };
+            sub.setStringValue(&NSString::from_str(detail_label(runner)));
+            if Some(*idx) == self.expanded
+                && let Some(reset) = &form.reset
+            {
+                reset.setEnabled(runner.is_some());
+            }
             label.setStringValue(&NSString::from_str(&role_model(
                 runner.unwrap_or(&p.runner),
                 &p.runner,
@@ -362,6 +372,21 @@ impl Editor {
             return Ok(());
         }
         self.note.clear();
+        if let Action::ChooseDefault(index) = action {
+            let c = self.catalog.as_ref().map_err(Clone::clone)?;
+            let Some(p) = c.profiles.get(index) else {
+                return Ok(());
+            };
+            if p.name == c.default_profile || !self.confirm_discard(mtm) {
+                return Ok(());
+            }
+            let name = p.name.clone();
+            let catalog = c.clone();
+            self.begin(name.clone(), "Применено", move || {
+                catalog.set_default(&name)
+            });
+            return Ok(());
+        }
         if matches!(
             action,
             Action::Reload | Action::Project | Action::Global | Action::Profile(_)
@@ -611,6 +636,14 @@ fn group(parent: &NSView, frame: NSRect) {
     );
 }
 
+fn detail_label(r: Option<&Runner>) -> &str {
+    match r {
+        None => "Из профиля",
+        Some(r) if r.effort.is_empty() => "Усилие из профиля",
+        Some(r) => &r.effort,
+    }
+}
+
 fn role_model(r: &Runner, base: &Runner) -> String {
     if r.executor == base.executor && r.model.is_empty() && !base.model.is_empty() {
         return format!("{}  ·  {}", base.executor, base.model);
@@ -636,58 +669,123 @@ fn runner_name(r: &Runner) -> String {
 }
 
 impl Editor {
-    pub fn draw(
-        &mut self,
-        root: &NSView,
-        d: &Delegate,
-        w: f64,
-        h: f64,
-    ) -> (Id<NSView>, Id<NSView>) {
+    pub fn resume(&mut self) {
+        if !self.dirty()
+            && let Ok(c) = &self.catalog
+        {
+            if let Some(p) = c.profiles.iter().find(|p| p.name == c.default_profile) {
+                self.draft = Some(p.clone());
+            }
+            self.expanded = None;
+            self.advanced = false;
+            self.note.clear();
+        }
+    }
+
+    pub fn overview(&mut self, root: &NSView, d: &Delegate, w: f64) {
         self.form = None;
+        let scope = self
+            .target
+            .project
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy());
+        let heading = scope
+            .map(|s| format!("Профиль по умолчанию · {s}"))
+            .unwrap_or_else(|| "Профиль CLI по умолчанию".into());
+        hint(root, rect(30., 20., w - 70., 20.), &heading);
+        let Ok(c) = &self.catalog else {
+            let message = if self.busy() {
+                "Загружаю профили…"
+            } else {
+                "Настройки RevMux недоступны"
+            };
+            text(root, rect(30., 48., w - 240., 24.), message, 15., true);
+            if !self.busy() {
+                d.button(
+                    root,
+                    rect(w - 195., 41., 167., 32.),
+                    "Проверить настройки",
+                    Action::Edit,
+                );
+            }
+            return;
+        };
+        let names = c
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
+        let picker = popup(
+            root,
+            rect(27., 42., 219., 32.),
+            &names,
+            &c.default_profile,
+            "Выбрать профиль CLI по умолчанию",
+        );
+        picker.setFont(Some(&NSFont::boldSystemFontOfSize(15.)));
+        picker.setEnabled(!self.busy());
+        d.bind(&picker, Action::ChooseDefault(0));
+        let subtitle = if self.busy() {
+            "Проверяю…".into()
+        } else if self.dirty() {
+            format!(
+                "Черновик · {}",
+                self.draft.as_ref().map(|p| p.name.as_str()).unwrap_or("")
+            )
+        } else {
+            c.profiles
+                .iter()
+                .find(|p| p.name == c.default_profile)
+                .map(|p| role_model(&p.runner, &p.runner))
+                .unwrap_or_else(|| "Выберите доступный профиль".into())
+        };
+        let meta = text(root, rect(261., 49., w - 447., 22.), &subtitle, 13., false);
+        meta.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        if let Some(p) = c.profiles.iter().find(|p| p.name == c.default_profile) {
+            meta.setToolTip(Some(&NSString::from_str(&runner_name(&p.runner))));
+        }
+        d.button(
+            root,
+            rect(w - 169., 41., 141., 33.),
+            if self.dirty() {
+                "К черновику"
+            } else {
+                "Настроить…"
+            },
+            Action::Edit,
+        );
+    }
+
+    pub fn draw(&mut self, root: &NSView, d: &Delegate, w: f64, h: f64) -> Id<NSView> {
+        self.form = None;
+        d.back(root, "Обзор");
         let project = self.target.project.as_ref();
         let dir = project
             .map(|p| p.join(".revmux"))
             .unwrap_or_else(|| self.target.config_dir.clone());
-        let scope = project
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Мои профили");
-        hint(root, rect(22., TOP + 6., SIDE - 70., 18.), scope)
-            .setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
+        let (folder, action) = if project.is_some() {
+            ("Личные профили", Action::Global)
+        } else {
+            ("Открыть проект…", Action::Project)
+        };
+        let folder_button = d.button(root, rect(w - 185., h - 39., 162., 29.), folder, action);
+        folder_button.setBordered(false);
+        folder_button.setAlignment(NSTextAlignment::Right);
+        folder_button.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
         d.icon(
             root,
-            rect(SIDE - 46., TOP, 32., 28.),
+            rect(21., h - 39., 29., 29.),
             "arrow.clockwise",
             "Обновить профили",
             Action::Reload,
         );
-        let list = self.catalog.as_ref().map(|c| c.profiles.len()).unwrap_or(0);
-        let side = scroll(
-            root,
-            rect(0., TOP + 33., SIDE, h - TOP - 91.),
-            list as f64 * 38. + 12.,
-        );
-        let (title, action) = if project.is_some() {
-            ("К моим профилям", Action::Global)
-        } else {
-            ("Открыть проект…", Action::Project)
-        };
-        let folder = d.button(root, rect(14., h - 47., SIDE - 28., 31.), title, action);
-        folder.setBordered(false);
-        folder.setAlignment(NSTextAlignment::Left);
-        if let Some(icon) =
-            NSImage::imageWithSystemSymbolName_accessibilityDescription(ns_string!("folder"), None)
-        {
-            folder.setImage(Some(&icon));
-            folder.setImagePosition(NSCellImagePosition::ImageLeading);
-        }
-        folder.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
-        let width = w - SIDE - 1.;
+        let width = w;
         let (Ok(c), Some(p)) = (&self.catalog, &self.draft) else {
-            let pane = scroll(root, rect(SIDE + 1., 0., width, h), 210.);
+            let pane = scroll(root, rect(0., 50., width, h - 98.), 210.);
             if self.busy() {
                 hint(&pane, rect(32., 40., width - 60., 22.), "Загружаю профили…");
-                return (side, pane);
+                return pane;
             }
             text(
                 &pane,
@@ -708,58 +806,29 @@ impl Editor {
                 rect(30., 115., width - 60., 20.),
                 "Проверьте revmux config в терминале и обновите список. Монитор доступен.",
             );
-            return (side, pane);
+            return pane;
         };
-        let sw = side.bounds().size.width;
-        for (i, item) in c.profiles.iter().enumerate() {
-            let y = 3. + 38. * i as f64;
-            let active = item.name == p.name;
-            let area = rect(12., y, sw - 24., 35.);
-            if active {
-                fill(
-                    &side,
-                    area,
-                    &NSColor::controlAccentColor().colorWithAlphaComponent(0.15),
-                    8.,
-                );
-            }
-            let t = text(
-                &side,
-                rect(24., y + 8., sw - 65., 21.),
-                &item.name,
-                14.,
-                active,
-            );
-            if active {
-                t.setTextColor(Some(&NSColor::controlAccentColor()));
-            }
-            let mut label = item.name.clone();
-            if item.name == c.default_profile {
-                text(&side, rect(sw - 40., y + 8., 23., 20.), "★", 14., false)
-                    .setTextColor(Some(&NSColor::systemOrangeColor()));
-                label.push_str(", по умолчанию");
-            }
-            d.hit(&side, area, &label, Action::Profile(i))
-                .setToolTip(Some(&NSString::from_str(&format!(
-                    "{label} · {}",
-                    runner_name(&item.runner)
-                ))));
-        }
         let dirty = self.dirty();
         let default = p.name == c.default_profile;
-        let right = w - 29.;
-        let title = text(
+        let right = w - 24.;
+        let names = c
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
+        let picker = popup(
             root,
-            rect(SIDE + 32., 19., width - 377., 35.),
+            rect(119., 14., (w - 469.).clamp(173., 290.), 31.),
+            &names,
             &p.name,
-            23.,
-            true,
+            "Профиль для настройки",
         );
-        title.setToolTip(Some(&NSString::from_str(&p.description)));
+        picker.setToolTip(Some(&NSString::from_str(&p.description)));
+        d.bind(&picker, Action::Profile(0));
         if !default {
             let star = d.button(
                 root,
-                rect(right - 333., 19., 162., 32.),
+                rect(right - 333., 14., 162., 32.),
                 "По умолчанию в CLI",
                 Action::Default,
             );
@@ -767,19 +836,21 @@ impl Editor {
         }
         d.icon(
             root,
-            rect(right - 164., 20., 35., 31.),
+            rect(right - 164., 14., 35., 31.),
             "doc.on.doc",
             "Создать копию",
             Action::Copy,
         );
         let save = d.button(
             root,
-            rect(right - 117., 19., 117., 32.),
+            rect(right - 117., 14., 117., 32.),
             "Сохранить",
             Action::Save,
         );
         save.setEnabled(dirty);
-        save.setBezelColor(Some(&NSColor::controlAccentColor()));
+        if dirty {
+            save.setBezelColor(Some(&NSColor::controlAccentColor()));
+        }
         save.setToolTip(Some(&NSString::from_str(&format!(
             "Записать в {}/prompts/profiles/{}.md",
             dir.display(),
@@ -791,14 +862,22 @@ impl Editor {
             "user" => "Личный профиль",
             _ => "Встроенный профиль",
         };
-        let summary = if default {
-            format!("★  По умолчанию в CLI   ·   {source}")
-        } else {
-            source.into()
-        };
-        let source_label = hint(root, rect(SIDE + 33., 52., width - 356., 18.), &summary);
+        let scope = project
+            .and_then(|p| p.file_name())
+            .map(|s| format!("{} · ", s.to_string_lossy()))
+            .unwrap_or_default();
+        let summary = format!(
+            "{scope}{}{}",
+            if default {
+                "★ По умолчанию в CLI  ·  "
+            } else {
+                ""
+            },
+            source
+        );
+        let source_label = hint(root, rect(56., h - 33., width - 248., 18.), &summary);
         source_label.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
-        let status = hint(root, rect(right - 315., 52., 315., 18.), &self.changes());
+        let status = hint(root, rect(30., 50., w - 60., 18.), &self.changes());
         status.setAlignment(NSTextAlignment::Right);
         let extra_height = match self.expanded {
             Some(1 | 2) => 56.,
@@ -809,7 +888,7 @@ impl Editor {
             + p.agents.len() as f64 * ROW
             + extra_height
             + if self.advanced { 178. } else { 0. };
-        let pane = scroll(root, rect(SIDE + 1., 82., width, h - 82.), height);
+        let pane = scroll(root, rect(0., 71., width, h - 115.), height);
         let width = pane.bounds().size.width;
         let panel = width - 60.;
         let controls = panel - 32.;
@@ -829,13 +908,14 @@ impl Editor {
                     c,
                     0,
                     "Профиль",
-                    Some(&p.runner),
+                    &p.runner,
                     rect(46., 41., controls, 27.),
                 )
             },
             name: None,
             description: None,
             labels: vec![],
+            reset: None,
             reveal: None,
             extra: None,
             save,
@@ -985,12 +1065,8 @@ impl Editor {
                 false,
             );
             value.setAlignment(NSTextAlignment::Right);
-            let detail = match r {
-                None => "Из профиля",
-                Some(r) if r.effort.is_empty() => "Усилие из профиля",
-                Some(r) => r.effort.as_str(),
-            };
-            hint(
+            let detail = detail_label(r);
+            let sub = hint(
                 &pane,
                 rect(
                     width - (width - 142.) * 0.54 - 78.,
@@ -999,9 +1075,9 @@ impl Editor {
                     18.,
                 ),
                 detail,
-            )
-            .setAlignment(NSTextAlignment::Right);
-            form.labels.push((idx, value));
+            );
+            sub.setAlignment(NSTextAlignment::Right);
+            form.labels.push((idx, value, sub));
             let arrow = if expanded { "⌄" } else { "›" };
             hint(
                 &pane,
@@ -1042,31 +1118,37 @@ impl Editor {
                     .setEnabled(p.agents.len() > 1);
                     y += 42.;
                 }
-                let reset = if r.is_some() { 118. } else { 0. };
-                if r.is_some() {
-                    d.button(
-                        &pane,
-                        rect(width - 157., y + 5., 113., 30.),
-                        "Из профиля",
-                        Action::Inherit(idx),
-                    )
-                    .setToolTip(Some(&NSString::from_str(&format!(
-                        "Вернуть назначение профиля для {name}"
-                    ))));
-                }
-                form.extra = Some(Assignment::draw(
+                let reset = d.button(
+                    &pane,
+                    rect(width - 157., y + 5., 113., 30.),
+                    "Из профиля",
+                    Action::Inherit(idx),
+                );
+                reset.setToolTip(Some(&NSString::from_str(&format!(
+                    "Вернуть назначение профиля для {name}"
+                ))));
+                reset.setEnabled(r.is_some());
+                form.reset = Some(reset);
+                let mut base = p.runner.clone();
+                base.effort.clear();
+                let mut row = Assignment::draw(
                     &pane,
                     d,
                     c,
                     idx,
                     name,
-                    r,
-                    rect(46., y + 6., controls - reset, 28.),
-                ));
+                    r.unwrap_or(&base),
+                    rect(46., y + 6., controls - 118., 28.),
+                );
+                // Merely opening an inherited row must not pin its values.
+                if r.is_none() {
+                    row.inherited = Some(base);
+                }
+                form.extra = Some(row);
                 y = top + extra_height;
             }
         }
         self.form = Some(form);
-        (side, pane)
+        pane
     }
 }

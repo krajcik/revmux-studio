@@ -12,6 +12,7 @@ use std::{
 
 pub struct Runs {
     pub snapshot: Snapshot,
+    pub events_open: bool,
     roots: Sender<PathBuf>,
     updates: Receiver<Snapshot>,
     selected: Option<PathBuf>,
@@ -45,6 +46,7 @@ impl Runs {
             roots,
             updates,
             snapshot: Snapshot::default(),
+            events_open: false,
             selected: None,
             filter,
             clock: None,
@@ -101,6 +103,7 @@ impl Runs {
     }
 
     pub fn select(&mut self, index: usize) {
+        self.events_open = false;
         self.selected = self.snapshot.runs.get(index).map(|r| r.dir.clone());
     }
 
@@ -109,7 +112,6 @@ impl Runs {
             .runs
             .iter()
             .find(|r| self.visible(r) && Some(&r.dir) == self.selected.as_ref())
-            .or_else(|| self.snapshot.runs.iter().find(|r| self.visible(r)))
     }
 
     pub fn reveal(&self) {
@@ -141,127 +143,220 @@ impl Runs {
         )
     }
 
-    pub fn draw(
+    fn warning(&self, root: &NSView, y: f64, w: f64) -> f64 {
+        let Some(first) = self.snapshot.warnings.first() else {
+            return 0.;
+        };
+        let label = text(root, rect(30., y, w - 60., 22.), first, 13., true);
+        label.setTextColor(Some(&NSColor::systemOrangeColor()));
+        label.setToolTip(Some(&NSString::from_str(
+            &self.snapshot.warnings.join("\n"),
+        )));
+        30.
+    }
+
+    pub fn list(
         &mut self,
         root: &NSView,
         d: &Delegate,
         w: f64,
         h: f64,
-    ) -> (Id<NSView>, Id<NSView>) {
+        history: bool,
+    ) -> Id<NSView> {
         self.clock = None;
         let rows: Vec<_> = self
             .snapshot
             .runs
             .iter()
             .enumerate()
-            .filter(|(_, r)| self.visible(r))
+            .filter(|(_, r)| self.visible(r) && (history || r.state == State::Running))
             .collect();
-        if let Some(dir) = &self.filter {
-            let b = d.button(
+        let mut top = if history {
+            d.back(root, "Обзор");
+            text(root, rect(131., 17., w - 365., 28.), "История", 19., true);
+            d.button(
                 root,
-                rect(14., TOP - 1., SIDE - 28., 30.),
-                "‹  Все запуски на Mac",
-                Action::ShowAll,
+                rect(w - 200., 13., 176., 32.),
+                "Открыть архив…",
+                Action::Archive,
             );
-            b.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
+            64.
         } else {
-            hint(
+            fill(
                 root,
-                rect(22., TOP + 6., SIDE - 30., 18.),
-                &format!("Все запуски на Mac  ·  {}", rows.len()),
+                rect(30., 94., w - 60., 1.),
+                &NSColor::separatorColor(),
+                0.,
             );
-        }
-        let archive = d.button(
-            root,
-            rect(14., h - 47., SIDE - 28., 31.),
-            "Открыть архив…",
-            Action::Archive,
-        );
-        archive.setAlignment(NSTextAlignment::Left);
-        archive.setBordered(false);
-        archive.setToolTip(Some(&NSString::from_str(
-            "Добавить папку задач RevMux к списку запусков",
-        )));
-        let side = scroll(
-            root,
-            rect(0., TOP + 33., SIDE, h - TOP - 91.),
-            24. + rows.len() as f64 * 53.,
-        );
-        if self.selected.is_none()
-            && let Some((_, r)) = rows.first().filter(|(_, r)| r.state == State::Running)
-        {
-            self.selected = Some(r.dir.clone());
-        }
-        let current = self.current();
-        for (i, (index, r)) in rows.iter().enumerate() {
-            let title = format!("{} / {}", r.task, r.round);
-            let desc = format!("{}  ·  {}", state(r.state).0, project(r));
-            d.choice(
-                &side,
-                12. + 53. * i as f64,
-                &title,
-                &desc,
-                current.is_some_and(|s| s.dir == r.dir),
-                Action::Run(*index),
-            );
-        }
-        let warnings = &self.snapshot.warnings;
-        let warning_h = if warnings.is_empty() { 0. } else { 38. };
-        let usable = w - SIDE;
-        if let Some(msg) = warnings.first() {
-            let label = text(
+            text(
                 root,
-                rect(SIDE + 26., 11., usable - 50., 22.),
-                msg,
-                13.,
+                rect(30., 119., w - 213., 30.),
+                "Активные ревью",
+                21.,
                 true,
             );
-            label.setTextColor(Some(&NSColor::systemOrangeColor()));
-            label.setToolTip(Some(&NSString::from_str(&warnings.join("\n"))));
+            let b = d.button(
+                root,
+                rect(w - 126., 115., 97., 31.),
+                "История",
+                Action::History,
+            );
+            b.setBordered(false);
+            b.setAlignment(NSTextAlignment::Right);
+            b.setContentTintColor(Some(&NSColor::controlAccentColor()));
+            if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("clock.arrow.circlepath"),
+                None,
+            ) {
+                b.setImage(Some(&image));
+                b.setImagePosition(NSCellImagePosition::ImageLeading);
+            }
+            162.
+        };
+        if let Some(dir) = &self.filter {
+            let scope = dir
+                .parent()
+                .filter(|p| p.ends_with(".revmux"))
+                .and_then(|p| p.parent())
+                .unwrap_or(dir);
+            let label = format!(
+                "Архив  ·  {}",
+                scope.file_name().unwrap_or_default().to_string_lossy()
+            );
+            hint(root, rect(30., top, w - 242., 21.), &label)
+                .setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
+            d.button(
+                root,
+                rect(w - 190., top - 7., 164., 30.),
+                "Все запуски на Mac",
+                Action::ShowAll,
+            );
+            top += 37.;
         }
-        let area = rect(SIDE + 1., warning_h, usable - 1., h - warning_h);
-        let Some(run) = current else {
-            let pane = scroll(root, area, 260.);
-            let y = (pane.bounds().size.height * 0.37).max(30.);
+        top += self.warning(root, top, w);
+        let pane = scroll(
+            root,
+            rect(0., top, w, h - top),
+            rows.len() as f64 * 72. + 22.,
+        );
+        let width = pane.bounds().size.width;
+        if rows.is_empty() {
+            let center = (h - top) * 0.45;
+            let (title, note) = if history {
+                (
+                    "Нет прошлых запусков",
+                    "Откройте папку задач RevMux, чтобы загрузить историю.",
+                )
+            } else if self.filter.is_some() {
+                (
+                    "В архиве нет активных ревью",
+                    "Перейдите ко всем запускам на Mac или откройте историю.",
+                )
+            } else {
+                (
+                    "Сейчас нет активных ревью",
+                    "Запустите RevMux из терминала или Orca. Ход ревью появится здесь.",
+                )
+            };
             if let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str("waveform.path.ecg"),
+                &NSString::from_str(if history {
+                    "clock"
+                } else {
+                    "waveform.path.ecg"
+                }),
                 None,
             ) {
                 let img = NSImageView::imageViewWithImage(&icon, d.mtm());
                 img.setContentTintColor(Some(&NSColor::controlAccentColor()));
                 img.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                img.setFrame(rect(usable / 2. - 30., y - 58., 60., 48.));
+                img.setFrame(rect(width / 2. - 27., center - 59., 54., 39.));
                 pane.addSubview(&img);
             }
+            text(&pane, rect(0., center, width, 25.), title, 18., true)
+                .setAlignment(NSTextAlignment::Center);
+            hint(&pane, rect(0., center + 34., width, 20.), note)
+                .setAlignment(NSTextAlignment::Center);
+        }
+        for (i, (index, r)) in rows.into_iter().enumerate() {
+            let y = i as f64 * 72.;
+            let frame = rect(26., y, width - 52., 64.);
+            fill(
+                &pane,
+                frame,
+                &NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.042),
+                12.,
+            );
+            let (status, color) = state(r.state);
+            fill(&pane, rect(44., y + 28., 9., 9.), &color, 4.5);
+            let title = format!("{} / {}", r.task, r.round);
+            let origin = project(r);
+            let subtitle = format!("{}  ·  {}", origin, r.profile);
             text(
                 &pane,
-                rect(0., y, usable, 28.),
-                if self.filter.is_some() {
-                    "В этом архиве нет запусков"
-                } else {
-                    "Ожидаю запуск RevMux"
-                },
-                20.,
+                rect(68., y + 11., width - 342., 22.),
+                &title,
+                15.,
                 true,
-            )
-            .setAlignment(NSTextAlignment::Center);
+            );
+            hint(&pane, rect(68., y + 35., width - 342., 18.), &subtitle);
+            let active = r.state == State::Running;
+            let stage = if active { stage_name(&r.stage) } else { status };
+            let detail = if active {
+                let done = r.agents.iter().filter(|a| a.status == "Завершён").count();
+                format!("Готово {done} из {}", r.agents.len())
+            } else {
+                r.updated.get(..16).unwrap_or("—").replace('T', "  ")
+            };
+            let t = text(
+                &pane,
+                rect(width - 257., y + 12., 178., 20.),
+                stage,
+                14.,
+                true,
+            );
+            t.setTextColor(Some(&color));
+            t.setAlignment(NSTextAlignment::Right);
+            hint(&pane, rect(width - 257., y + 35., 178., 18.), &detail)
+                .setAlignment(NSTextAlignment::Right);
+            hint(&pane, rect(width - 58., y + 18., 20., 28.), "›")
+                .setFont(Some(&NSFont::systemFontOfSize(21.)));
+            d.hit(
+                &pane,
+                frame,
+                &format!("{title} · {subtitle} · {stage} · {detail}"),
+                Action::Run(index),
+            );
+        }
+        pane
+    }
+
+    pub fn draw(
+        &mut self,
+        root: &NSView,
+        d: &Delegate,
+        w: f64,
+        h: f64,
+        history: bool,
+    ) -> Id<NSView> {
+        self.clock = None;
+        d.back(
+            root,
+            if history {
+                "История"
+            } else {
+                "Обзор"
+            },
+        );
+        let top = 48. + self.warning(root, 48., w);
+        let area = rect(0., top, w, h - top);
+        let Some(run) = self.current() else {
+            let pane = scroll(root, area, 100.);
             hint(
                 &pane,
-                rect(0., y + 40., usable, 20.),
-                if self.filter.is_some() {
-                    "Для наблюдения за всеми проектами нажмите «Все запуски на Mac»."
-                } else {
-                    "Запустите ревью из терминала или Orca. Оно появится здесь автоматически."
-                },
-            )
-            .setAlignment(NSTextAlignment::Center);
-            hint(
-                &pane,
-                rect(0., y + 62., usable, 20.),
-                "Чтобы увидеть прошлые раунды, откройте каталог задач.",
-            )
-            .setAlignment(NSTextAlignment::Center);
-            return (side, pane);
+                rect(30., 24., w - 60., 22.),
+                "Данные запуска больше недоступны.",
+            );
+            return pane;
         };
         let mut events: Vec<_> = run
             .events
@@ -281,6 +376,9 @@ impl Runs {
             .collect();
         if events.is_empty() {
             events.extend(run.events.last());
+        }
+        if !self.events_open {
+            events.clear();
         }
         let height = 292. + 57. * run.agents.len() as f64 + 24. * events.len() as f64;
         let doc = scroll(root, area, height);
@@ -333,13 +431,7 @@ impl Runs {
             12.,
         );
         let (status, color) = state(run.state);
-        let stage = match run.stage.as_str() {
-            "find" => "Поиск",
-            "synthesis" => "Синтез",
-            "verify" => "Проверка",
-            "" => "—",
-            other => other,
-        };
+        let stage = stage_name(&run.stage);
         let done = run.agents.iter().filter(|a| a.status == "Завершён").count();
         let errors = run.agents.iter().filter(|a| a.status == "Ошибка").count();
         let found = run.findings.map(|n| n.to_string()).unwrap_or("—".into());
@@ -477,14 +569,19 @@ impl Runs {
             label.setTextColor(Some(&color));
             y += 57.;
         }
-        if !events.is_empty() {
-            text(
+        if !run.events.is_empty() {
+            let b = d.button(
                 &doc,
-                rect(26., y + 12., width - 52., 23.),
-                "Последние события",
-                16.,
-                true,
+                rect(24., y + 9., 236., 31.),
+                if self.events_open {
+                    "⌄  Последние события"
+                } else {
+                    "›  Последние события"
+                },
+                Action::ToggleEvents,
             );
+            b.setBordered(false);
+            b.setAlignment(NSTextAlignment::Left);
         }
         y += 48.;
         for line in events {
@@ -496,7 +593,17 @@ impl Runs {
             y += 24.;
         }
         self.clock = clock;
-        (side, doc)
+        doc
+    }
+}
+
+fn stage_name(stage: &str) -> &str {
+    match stage {
+        "find" => "Поиск",
+        "synthesis" => "Синтез",
+        "verify" => "Проверка",
+        "" => "Запуск",
+        other => other,
     }
 }
 

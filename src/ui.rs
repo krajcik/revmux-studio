@@ -5,8 +5,6 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use std::path::PathBuf;
 
 pub type Id<T> = Retained<T>;
-pub const SIDE: f64 = 246.;
-pub const TOP: f64 = 63.;
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -184,31 +182,18 @@ impl Delegate {
         b
     }
 
-    pub fn choice(
-        &self,
-        parent: &NSView,
-        y: f64,
-        title: &str,
-        detail: &str,
-        active: bool,
-        action: Action,
-    ) {
-        let w = parent.bounds().size.width;
-        let area = rect(10., y, w - 20., 49.);
-        if active {
-            fill(
-                parent,
-                area,
-                &NSColor::controlAccentColor().colorWithAlphaComponent(0.16),
-                9.,
-            );
+    pub fn back(&self, parent: &NSView, title: &str) {
+        let b = self.button(parent, rect(17., 14., 112., 30.), title, Action::Home);
+        b.setBordered(false);
+        b.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        b.setAlignment(NSTextAlignment::Left);
+        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("chevron.left"),
+            None,
+        ) {
+            b.setImage(Some(&image));
+            b.setImagePosition(NSCellImagePosition::ImageLeading);
         }
-        let name = text(parent, rect(22., y + 6., w - 44., 19.), title, 14., active);
-        if active {
-            name.setTextColor(Some(&NSColor::controlAccentColor()));
-        }
-        hint(parent, rect(22., y + 26., w - 44., 17.), detail);
-        self.hit(parent, area, &format!("{title} · {detail}"), action);
     }
 }
 
