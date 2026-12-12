@@ -229,7 +229,7 @@ impl Documents {
                     115.,
                     "Назначить…",
                     Cmd::Assign(index),
-                    "Выбрать профиль и участника для линзы",
+                    "Выбрать профиль и модель или алиас для линзы",
                 ),
             ] {
                 let b = d.button(
@@ -239,6 +239,7 @@ impl Documents {
                     Action::Document(cmd),
                 );
                 b.setEnabled(idle);
+                b.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title} · {name}"))));
                 b.setToolTip(Some(&NSString::from_str(tip)));
             }
         }

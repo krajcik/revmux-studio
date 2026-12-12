@@ -5,7 +5,7 @@ mod journal;
 mod runs;
 mod ui;
 
-use editor::Editor;
+use editor::{AliasCmd, Aliases, Editor};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, runtime::ProtocolObject, sel};
 use objc2_app_kit::*;
 use objc2_foundation::{
@@ -24,6 +24,10 @@ enum Action {
     Edit,
     History,
     Texts,
+    Library,
+    Aliases,
+    Alias(AliasCmd),
+    UseAlias(usize, usize),
     Document(Cmd),
     ChooseDefault(usize),
     ToggleEvents,
@@ -141,8 +145,8 @@ define_class!(
             self.with_session(|s| {
                 let loaded=s.editor.finish(self.mtm());
                 if loaded && let Some(root)=s.editor.project_archive(){s.runs.add_root(root);}
-                if loaded && std::mem::take(&mut s.open_after_save) && s.page==Page::Edit && !s.editor.dirty(){
-                    s.open_documents(self);
+                if loaded && let Some(action)=s.open_after_save.take() && !s.editor.dirty(){
+                    s.open_documents(self,action);
                     s.draw(self);
                     return;
                 }
@@ -154,6 +158,13 @@ define_class!(
                 if let Some(log)=&mut s.journal {
                     log.update();
                     if let Some(run)=s.runs.current() && log.sync_sources(run) {s.draw(self);}
+                    return;
+                }
+                if s.page==Page::Aliases {
+                    if loaded {s.aliases.finish(&s.editor);s.draw(self);}
+                    else if !s.window.firstResponder().is_some_and(|v|v.downcast_ref::<NSTextView>().is_some()) && s.editor.update_models() {
+                        s.capture(); s.draw(self);
+                    }
                     return;
                 }
                 if s.page==Page::Edit
@@ -177,7 +188,7 @@ define_class!(
 
         #[unsafe(method(saveProfile:))]
         fn save(&self, _: &NSMenuItem) {
-            self.with_session(|s| match s.page { Page::Edit=>s.act(self,Action::Save),Page::Texts=>s.act(self,Action::Document(Cmd::Save)),_=>() });
+            self.with_session(|s| match s.page { Page::Edit=>s.act(self,Action::Save),Page::Texts=>s.act(self,Action::Document(Cmd::Save)),Page::Aliases=>s.act(self,Action::Alias(AliasCmd::Save)),_=>() });
         }
     }
 );
@@ -186,6 +197,8 @@ impl Action {
     fn selected(self, index: usize) -> Self {
         match self {
             Action::Profile(_) => Action::Profile(index),
+            Action::UseAlias(slot, _) => Action::UseAlias(slot, index),
+            Action::Alias(AliasCmd::Adopt(_)) => Action::Alias(AliasCmd::Adopt(index)),
             Action::ChooseDefault(_) => Action::ChooseDefault(index),
             Action::FilterLog(_) => Action::FilterLog(index),
             Action::Document(Cmd::Kind(_)) => Action::Document(Cmd::Kind(index)),
@@ -213,6 +226,15 @@ impl Delegate {
     fn can_close(&self) -> bool {
         let mut ok = false;
         self.with_session(|s| {
+            if s.page == Page::Aliases {
+                s.capture();
+                ok = s.aliases.can_leave(self.mtm());
+                if ok {
+                    s.aliases = Aliases::default();
+                    s.page = Page::Home;
+                }
+                return;
+            }
             if let Some(docs) = &s.docs {
                 ok = docs.can_leave(self.mtm());
                 if ok {
@@ -339,6 +361,7 @@ enum Page {
     Run,
     Journal,
     Texts,
+    Aliases,
 }
 
 struct Session {
@@ -348,12 +371,14 @@ struct Session {
     editor: Editor,
     runs: Runs,
     docs: Option<Documents>,
-    open_after_save: bool,
+    open_after_save: Option<Action>,
+    aliases: Aliases,
+    from_library: bool,
     journal: Option<journal::Journal>,
     page: Page,
     back: Page,
     detail: Option<Id<NSView>>,
-    offsets: [f64; 6],
+    offsets: [f64; 7],
 }
 
 impl Session {
@@ -420,12 +445,14 @@ impl Session {
             editor,
             runs,
             docs: None,
-            open_after_save: false,
+            open_after_save: None,
+            aliases: Aliases::default(),
+            from_library: false,
             journal: None,
             page: Page::Home,
             back: Page::Home,
             detail: None,
-            offsets: [0.; 6],
+            offsets: [0.; 7],
         }
     }
 
@@ -440,10 +467,13 @@ impl Session {
         if self.page == Page::Edit && !self.editor.busy() {
             self.editor.capture();
         }
+        if self.page == Page::Aliases && !self.editor.busy() {
+            self.aliases.capture(&self.editor);
+        }
         self.remember_scroll();
     }
 
-    fn open_documents(&mut self, d: &Delegate) {
+    fn open_documents(&mut self, d: &Delegate, action: Action) {
         if self.editor.busy() {
             return;
         }
@@ -451,7 +481,7 @@ impl Session {
             let a = alert(
                 d.mtm(),
                 "Сохранить назначения перед переходом?",
-                "Редактор текстов откроет последнюю записанную версию профиля.",
+                "Дальше будет использоваться сохранённая версия профиля.",
             );
             a.addButtonWithTitle(ns_string!("Сохранить и открыть"));
             a.addButtonWithTitle(ns_string!("Остаться"));
@@ -459,14 +489,26 @@ impl Session {
             match a.runModal() {
                 v if v == NSAlertFirstButtonReturn => {
                     self.act(d, Action::Save);
-                    self.open_after_save = self.editor.busy();
+                    self.open_after_save = self.editor.busy().then_some(action);
                     return;
                 }
                 v if v == NSAlertThirdButtonReturn => self.editor.discard_draft(),
                 _ => return,
             }
         }
-        match self.editor.documents(d.mtm()) {
+        if matches!(action, Action::Aliases) {
+            self.aliases = Aliases::default();
+            self.page = Page::Aliases;
+            self.offsets[Page::Aliases as usize] = 0.;
+            return;
+        }
+        self.from_library = matches!(action, Action::Library);
+        let result = if self.from_library {
+            self.editor.lenses(d.mtm())
+        } else {
+            self.editor.documents(d.mtm())
+        };
+        match result {
             Ok(docs) => {
                 self.docs = Some(docs);
                 self.page = Page::Texts;
@@ -481,7 +523,37 @@ impl Session {
         self.capture();
         let old = self.editor.draft.as_ref().map(|p| p.name.clone());
         match action {
-            Action::Texts => self.open_documents(d),
+            Action::Texts | Action::Library | Action::Aliases => self.open_documents(d, action),
+            Action::Home if self.page == Page::Aliases => {
+                if self.aliases.back(d.mtm()) {
+                    self.page = Page::Home;
+                }
+                self.offsets[Page::Aliases as usize] = 0.;
+            }
+            Action::Alias(cmd) => {
+                if let Err(e) = self.aliases.act(d.mtm(), &mut self.editor, cmd) {
+                    alert(d.mtm(), "Проверьте алиас", &e).runModal();
+                }
+                self.offsets[Page::Aliases as usize] = 0.;
+            }
+            Action::ChangeRunner(_) if self.page == Page::Aliases => {}
+            Action::Document(Cmd::Assign(index)) => {
+                if let Some(docs) = self.docs.as_ref()
+                    && let Some(name) = docs.lens_name(index)
+                {
+                    match self.editor.assign_lens(d.mtm(), docs.catalog(), &name) {
+                        Ok(true) => {
+                            self.docs = None;
+                            self.page = Page::Edit;
+                            self.offsets[Page::Edit as usize] = 0.;
+                        }
+                        Ok(false) => (),
+                        Err(e) => {
+                            alert(d.mtm(), "Назначение линзы", &e).runModal();
+                        }
+                    }
+                }
+            }
             Action::Document(cmd) => {
                 if let Some(docs) = &mut self.docs
                     && let Err(message) = docs.act(d.mtm(), cmd)
@@ -490,17 +562,18 @@ impl Session {
                 }
             }
             Action::Home if self.page == Page::Texts => {
-                if !self
-                    .docs
-                    .as_ref()
-                    .is_some_and(|docs| docs.can_leave(d.mtm()))
-                {
+                if !self.docs.as_mut().is_some_and(|docs| docs.back(d.mtm())) {
+                    self.draw(d);
                     return;
                 }
                 if self.docs.take().is_some_and(|docs| docs.changed) {
                     let _ = self.editor.act(d.mtm(), Action::Reload);
                 }
-                self.page = Page::Edit;
+                self.page = if self.from_library {
+                    Page::Home
+                } else {
+                    Page::Edit
+                };
             }
             Action::Home => {
                 self.page = if self.page == Page::Journal {
@@ -592,7 +665,10 @@ impl Session {
         }
         if matches!(
             action,
-            Action::AddAgent | Action::Expand(_) | Action::Advanced
+            Action::AddAgent
+                | Action::Expand(_)
+                | Action::Advanced
+                | Action::Document(Cmd::Assign(_))
         ) && let (Some(detail), Some(area)) = (&self.detail, self.editor.reveal())
         {
             detail.scrollRectToVisible(area);
@@ -623,8 +699,9 @@ impl Session {
             Page::Journal => self.journal.as_ref().unwrap().draw(parent, d, w, h),
             Page::Run => self.runs.draw(parent, d, w, h, self.back == Page::History),
             Page::Edit => self.editor.draw(parent, d, w, h),
+            Page::Aliases => self.aliases.draw(&self.editor, parent, d, w, h),
         };
-        if self.page == Page::Edit && self.editor.busy() {
+        if matches!(self.page, Page::Edit | Page::Aliases) && self.editor.busy() {
             for view in [&**parent, &*detail] {
                 for item in view.subviews() {
                     if let Some(control) = item.downcast_ref::<NSControl>()

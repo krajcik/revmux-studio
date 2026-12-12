@@ -644,7 +644,7 @@ impl Documents {
             back.setEnabled(idle);
             text(root, rect(140., 20., w - 345., 24.), &self.name, 16., true);
         } else {
-            d.back(root, "Настройки");
+            d.back(root, "Профили");
             let kind = popup(
                 root,
                 rect(132., 14., 112., 30.),
