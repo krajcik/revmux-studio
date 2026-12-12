@@ -1,9 +1,10 @@
 use crate::{Action, Delegate, ui::*};
-use objc2::MainThreadOnly;
 use objc2_app_kit::*;
 use objc2_foundation::{MainThreadMarker, NSRect, NSString, ns_string};
+use revmux_mac::models::{self, Model};
 use revmux_mac::profiles::{Agent, Catalog, Profile, Runner, Target};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     thread::{self, JoinHandle},
 };
@@ -19,6 +20,7 @@ const AUTO: &str = "Авто";
 const ROW: f64 = 55.;
 
 pub struct Editor {
+    discovery: Discovery,
     target: Target,
     job: Option<JoinHandle<Result<Loaded, String>>>,
     catalog: Result<Catalog, String>,
@@ -45,11 +47,71 @@ struct Assignment {
     inherited: Option<Runner>,
     original: String,
     executor: Id<NSPopUpButton>,
-    model: Id<NSComboBox>,
+    model: Id<NSPopUpButton>,
     effort: Id<NSPopUpButton>,
 }
 
-fn models(c: &Catalog, executor: &str) -> Vec<String> {
+type Models = Result<Vec<Model>, String>;
+
+#[derive(Default)]
+struct Discovery {
+    completed: BTreeMap<String, Models>,
+    pending: Vec<(String, JoinHandle<Models>)>,
+}
+
+impl Discovery {
+    fn poll(&mut self, c: &Catalog) -> bool {
+        for id in &c.executors {
+            if !self.completed.contains_key(id) && !self.pending.iter().any(|(name, _)| name == id)
+            {
+                let name = id.clone();
+                self.pending
+                    .push((id.clone(), thread::spawn(move || models::discover(&name))));
+            }
+        }
+        let mut changed = false;
+        for i in (0..self.pending.len()).rev() {
+            if self.pending[i].1.is_finished() {
+                let (name, job) = self.pending.swap_remove(i);
+                let result = job.join().unwrap_or_else(|_| Err("Нет ответа".into()));
+                self.completed.insert(name, result);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn live(&self, id: &str) -> Option<&[Model]> {
+        self.completed
+            .get(id)?
+            .as_deref()
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+
+    fn names(&self, c: &Catalog, executor: &str) -> Vec<String> {
+        if let Some(live) = self.live(executor) {
+            return live.iter().map(|m| m.id.clone()).collect();
+        }
+        fallback(c, executor)
+    }
+
+    fn effort_choices(&self, c: &Catalog, r: &Runner) -> Vec<String> {
+        let Some(model) = self
+            .live(&r.executor)
+            .and_then(|list| list.iter().find(|m| m.id == r.model))
+        else {
+            return c.efforts.clone();
+        };
+        c.efforts
+            .iter()
+            .filter(|v| model.efforts.contains(v))
+            .cloned()
+            .collect()
+    }
+}
+
+fn fallback(c: &Catalog, executor: &str) -> Vec<String> {
     let mut names = Vec::new();
     for p in &c.profiles {
         for r in std::iter::once(&p.runner)
@@ -76,7 +138,10 @@ impl Assignment {
         let effort = selected(&self.effort);
         let current = Runner {
             executor,
-            model: self.model.stringValue().to_string().trim().to_owned(),
+            model: match selected(&self.model) {
+                s if s == AUTO => String::new(),
+                s => s,
+            },
             effort: if effort == AUTO || effort == INHERIT {
                 String::new()
             } else {
@@ -89,7 +154,7 @@ impl Assignment {
     fn draw(
         parent: &NSView,
         d: &Delegate,
-        catalog: &Catalog,
+        (catalog, discovery): (&Catalog, &Discovery),
         index: usize,
         name: &str,
         runner: &Runner,
@@ -107,25 +172,39 @@ impl Assignment {
             &format!("{name}, исполнитель"),
         );
         d.bind(&executor, Action::ChangeRunner(index));
-        let model = NSComboBox::initWithFrame(
-            NSComboBox::alloc(d.mtm()),
-            rect(x + 142., y + 2., w - 255., 24.),
+        let mut names = discovery.names(catalog, harness);
+        let found = runner.model.is_empty() || names.contains(&runner.model);
+        let current = if runner.model.is_empty() {
+            AUTO
+        } else {
+            &runner.model
+        };
+        names.push(AUTO.into());
+        let model = popup(
+            parent,
+            rect(x + 141., y, w - 253., 27.),
+            &names,
+            current,
+            &format!("{name}, модель"),
         );
-        for value in models(catalog, harness) {
-            // Strings are retained by this non-data-source combo box.
-            unsafe { model.addItemWithObjectValue(&NSString::from_str(&value)) };
-        }
-        model.setStringValue(&NSString::from_str(&runner.model));
-        model.setPlaceholderString(Some(ns_string!("Модель исполнителя")));
-        model.setToolTip(Some(ns_string!(
-            "Выберите модель из профилей или введите идентификатор"
-        )));
-
-        model.setAccessibilityLabel(Some(&NSString::from_str(&format!("{name}, модель"))));
-        parent.addSubview(&model);
+        d.bind(&model, Action::ChangeRunner(index));
+        let origin = if discovery.live(harness).is_some() {
+            if found {
+                "Каталог исполнителя"
+            } else {
+                "Сохранённая модель не найдена у исполнителя"
+            }
+        } else if discovery.completed.contains_key(harness) {
+            "Нет ответа от исполнителя. Список из профилей RevMux"
+        } else {
+            "Загружаю каталог исполнителя. Пока показаны модели из профилей"
+        };
+        model.setToolTip(Some(&NSString::from_str(&format!(
+            "{origin} · {harness} · {current}"
+        ))));
         let implicit = if index == 0 { AUTO } else { INHERIT };
         let mut efforts = vec![implicit.to_string()];
-        efforts.extend(catalog.efforts.iter().cloned());
+        efforts.extend(discovery.effort_choices(catalog, runner));
         let level = if runner.effort.is_empty() {
             implicit
         } else {
@@ -152,6 +231,7 @@ impl Assignment {
 impl Editor {
     pub fn new(target: Target) -> Self {
         let mut editor = Self {
+            discovery: Discovery::default(),
             target,
             job: None,
             catalog: Err(String::new()),
@@ -163,6 +243,24 @@ impl Editor {
         };
         editor.begin(String::new(), "", || Ok(()));
         editor
+    }
+
+    pub fn documents(&self, mtm: MainThreadMarker) -> Result<crate::Documents, String> {
+        if self.dirty() {
+            return Err(
+                "Сначала сохраните изменения профиля. Для отмены перечитайте настройки.".into(),
+            );
+        }
+        let catalog = self.catalog.as_ref().map_err(Clone::clone)?;
+        let p = self.draft.as_ref().ok_or("Выберите профиль.")?;
+        crate::Documents::new(mtm, catalog.clone(), self.target.clone(), &p.name)
+    }
+
+    pub fn update_models(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.catalog.as_ref().is_ok_and(|c| self.discovery.poll(c))
     }
 
     pub fn project_archive(&self) -> Option<PathBuf> {
@@ -206,7 +304,15 @@ impl Editor {
                 && prev.model != p.runner.model
             {
                 prev.model = p.runner.model.clone();
-                row.model.setStringValue(&NSString::from_str(&prev.model));
+                let title = NSString::from_str(if prev.model.is_empty() {
+                    AUTO
+                } else {
+                    &prev.model
+                });
+                if row.model.itemWithTitle(&title).is_none() {
+                    row.model.addItemWithTitle(&title);
+                }
+                row.model.selectItemWithTitle(&title);
             }
             match idx {
                 1 => p.synthesis = row.read(),
@@ -406,7 +512,10 @@ impl Editor {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             match action {
-                Action::Reload => self.begin(name, "", || Ok(())),
+                Action::Reload => {
+                    self.discovery.completed.clear();
+                    self.begin(name, "", || Ok(()));
+                }
                 Action::Project => {
                     if let Some(path) = choose_dir(
                         mtm,
@@ -468,17 +577,23 @@ impl Editor {
                         f.extra.as_ref()
                     }
                 });
-                if let Some(r) = runner
-                    && previous.is_none_or(|v| v.original != r.executor)
-                {
-                    r.model = if r.executor == base.executor && idx != 0 {
-                        base.model
-                    } else {
-                        models(c, &r.executor)
-                            .into_iter()
-                            .next()
-                            .unwrap_or_default()
-                    };
+                if let Some(r) = runner {
+                    if previous.is_none_or(|v| v.original != r.executor) {
+                        r.model = if r.executor == base.executor && idx != 0 {
+                            base.model
+                        } else {
+                            self.discovery
+                                .names(c, &r.executor)
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default()
+                        };
+                    }
+                    if !r.effort.is_empty()
+                        && !self.discovery.effort_choices(c, r).contains(&r.effort)
+                    {
+                        r.effort.clear();
+                    }
                 }
             }
             Action::AddAgent => {
@@ -602,6 +717,9 @@ fn edit_lenses(mtm: MainThreadMarker, c: &Catalog, a: &mut Agent) -> Result<(), 
         };
         b.setFrame(rect((i % 2) as f64 * 185., (i / 2) as f64 * 28., 184., 26.));
         b.setState(a.lenses.contains(lens) as isize);
+        b.setToolTip(Some(&NSString::from_str(&format!(
+            "Назначить линзу {lens} этому участнику"
+        ))));
         view.addSubview(&b);
         choices.push(b);
     }
@@ -740,14 +858,21 @@ impl Editor {
                 .map(|p| role_model(&p.runner, &p.runner))
                 .unwrap_or_else(|| "Выберите доступный профиль".into())
         };
-        let meta = text(root, rect(261., 49., w - 447., 22.), &subtitle, 13., false);
+        d.icon(
+            root,
+            rect(w - 67., 41., 37., 32.),
+            "circle.lefthalf.filled",
+            "Тема оформления",
+            Action::Theme,
+        );
+        let meta = text(root, rect(261., 49., w - 461., 22.), &subtitle, 13., false);
         meta.setTextColor(Some(&NSColor::secondaryLabelColor()));
         if let Some(p) = c.profiles.iter().find(|p| p.name == c.default_profile) {
             meta.setToolTip(Some(&NSString::from_str(&runner_name(&p.runner))));
         }
         d.button(
             root,
-            rect(w - 169., 41., 141., 33.),
+            rect(w - 192., 41., 117., 33.),
             if self.dirty() {
                 "К черновику"
             } else {
@@ -777,7 +902,7 @@ impl Editor {
             root,
             rect(21., h - 39., 29., 29.),
             "arrow.clockwise",
-            "Обновить профили",
+            "Перечитать профили и обновить списки моделей",
             Action::Reload,
         );
         let width = w;
@@ -808,6 +933,15 @@ impl Editor {
             );
             return pane;
         };
+        let docs = d.button(
+            root,
+            rect(w - 344., h - 40., 158., 31.),
+            "Тексты и линзы…",
+            Action::Texts,
+        );
+        docs.setToolTip(Some(ns_string!(
+            "Изменить или клонировать инструкции профиля и линзы"
+        )));
         let dirty = self.dirty();
         let default = p.name == c.default_profile;
         let right = w - 24.;
@@ -875,7 +1009,7 @@ impl Editor {
             },
             source
         );
-        let source_label = hint(root, rect(56., h - 33., width - 248., 18.), &summary);
+        let source_label = hint(root, rect(56., h - 33., width - 407., 18.), &summary);
         source_label.setToolTip(Some(&NSString::from_str(&dir.to_string_lossy())));
         let status = hint(root, rect(30., 50., w - 60., 18.), &self.changes());
         status.setAlignment(NSTextAlignment::Right);
@@ -898,14 +1032,24 @@ impl Editor {
         let mut form = Form {
             base: {
                 group(&pane, rect(30., 6., panel, 79.));
-                for (x, label) in [(48., "Исполнитель"), (190., "Модель профиля")]
-                {
+                let title = if self.discovery.live(&p.runner.executor).is_some() {
+                    "Модель профиля"
+                } else if self.discovery.completed.contains_key(&p.runner.executor) {
+                    "Модель из профилей"
+                } else {
+                    "Модель · загрузка…"
+                };
+                for (x, label) in [
+                    (48., "Исполнитель"),
+                    (190., title),
+                    (width - 148., "Усилие"),
+                ] {
                     hint(&pane, rect(x, 19., 150., 18.), label);
                 }
                 Assignment::draw(
                     &pane,
                     d,
-                    c,
+                    (c, &self.discovery),
                     0,
                     "Профиль",
                     &p.runner,
@@ -921,10 +1065,7 @@ impl Editor {
             save,
             status,
         };
-        form.base.effort.setHidden(!self.advanced);
-        form.base
-            .model
-            .setFrame(rect(188., 43., controls - 143., 24.));
+
         text(&pane, rect(32., 114., 210., 22.), "Участники", 16., true);
         let count = p.agents.iter().filter(|a| a.runner.is_some()).count();
         if count > 0 {
@@ -980,7 +1121,7 @@ impl Editor {
                 hint(
                     &pane,
                     rect(width - 360., y + 5., 324., 20.),
-                    "Усилие, описание, синтез и проверка",
+                    "Описание, синтез и проверка",
                 )
                 .setAlignment(NSTextAlignment::Right);
                 d.hit(
@@ -994,11 +1135,11 @@ impl Editor {
                 }
                 form.reveal = Some(rect(30., y, panel, 205.));
                 y += 40.;
-                hint(&pane, rect(35., y + 5., 140., 18.), "Усилие профиля");
-                form.base.effort.setFrame(rect(165., y, 128., 28.));
+                hint(&pane, rect(35., y + 5., 140., 18.), "Описание");
+
                 form.description = Some(input(
                     &pane,
-                    rect(307., y + 2., width - 340., 24.),
+                    rect(138., y + 2., width - 171., 24.),
                     &p.description,
                     "Описание профиля",
                 ));
@@ -1134,7 +1275,7 @@ impl Editor {
                 let mut row = Assignment::draw(
                     &pane,
                     d,
-                    c,
+                    (c, &self.discovery),
                     idx,
                     name,
                     r.unwrap_or(&base),

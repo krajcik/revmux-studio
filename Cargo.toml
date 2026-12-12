@@ -1,6 +1,6 @@
 [package]
 name = "revmux-mac"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -12,12 +12,12 @@ path = "src/main.rs"
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSAccessibilityProtocols", "NSAlert", "NSApplication", "NSBox", "NSButton", "NSButtonCell",
-    "NSCell", "NSColor", "NSComboBox", "NSControl", "NSEvent", "NSFont",
+    "std", "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication", "NSBox", "NSButton", "NSButtonCell",
+    "NSCell", "NSColor", "NSClipView", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
     "NSGraphics", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle",
     "NSPopUpButton", "NSProgressIndicator", "NSResponder", "NSSavePanel",
     "NSRunningApplication", "NSScrollView", "NSSegmentedControl", "NSText",
-    "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
+    "NSTextView", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
 ] }
 objc2-foundation = "0.3"
 serde = { version = "1", features = ["derive"] }

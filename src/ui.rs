@@ -84,6 +84,7 @@ pub fn hint(parent: &NSView, frame: NSRect, value: &str) -> Id<NSTextField> {
 pub fn input(parent: &NSView, frame: NSRect, value: &str, label: &str) -> Id<NSTextField> {
     let field = NSTextField::textFieldWithString(&NSString::from_str(value), parent.mtm());
     field.setFrame(frame);
+    field.setToolTip(Some(&NSString::from_str(label)));
     field.setUsesSingleLineMode(true);
     field.setAccessibilityLabel(Some(&NSString::from_str(label)));
     parent.addSubview(&field);
@@ -107,6 +108,7 @@ pub fn popup(
         menu.addItemWithTitle(&value);
     }
     menu.selectItemWithTitle(&value);
+    menu.setToolTip(Some(&NSString::from_str(&format!("{label} · {selected}"))));
     menu.setAccessibilityLabel(Some(&NSString::from_str(label)));
     parent.addSubview(&menu);
     menu
@@ -146,6 +148,20 @@ impl Delegate {
             )
         };
         b.setFrame(frame);
+        let tip = match action {
+            Action::Edit => "Открыть назначения, тексты профилей и линзы",
+            Action::History => "Последние запуски и архивы RevMux",
+            Action::Home => "Вернуться назад. Правки профиля останутся в черновике",
+            Action::AllAgents => "Вернуть всем участникам назначения профиля. Этапы не изменятся",
+            Action::Lenses(_) => "Выбрать направления проверки для этого участника",
+            Action::ToggleEvents => "Показать или скрыть краткую историю событий",
+            Action::ShowAll => "Снять фильтр архива и показать все доступные запуски",
+            Action::Journal => "Открыть живой журнал этого ревью по участникам и этапам",
+            Action::LogEnd => "Перейти к последнему сообщению и следить за новыми",
+            Action::Artifact(_) => "Открыть файл в TextEdit",
+            _ => title,
+        };
+        b.setToolTip(Some(&NSString::from_str(tip)));
         self.bind(&b, action);
         parent.addSubview(&b);
         b
@@ -184,6 +200,9 @@ impl Delegate {
 
     pub fn back(&self, parent: &NSView, title: &str) {
         let b = self.button(parent, rect(17., 14., 112., 30.), title, Action::Home);
+        if title != "Обзор" {
+            b.setToolTip(Some(&NSString::from_str(&format!("Назад · {title}"))));
+        }
         b.setBordered(false);
         b.setContentTintColor(Some(&NSColor::controlAccentColor()));
         b.setAlignment(NSTextAlignment::Left);
@@ -216,4 +235,50 @@ pub fn choose_dir(mtm: MainThreadMarker, title: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(panel.URL()?.path()?.to_string()))
+}
+
+pub struct TextArea {
+    pub scroll: Id<NSScrollView>,
+    pub view: Id<NSTextView>,
+}
+
+impl TextArea {
+    pub fn new(mtm: MainThreadMarker, editable: bool, label: &str) -> Self {
+        let scroll = NSTextView::scrollableTextView(mtm);
+        let view = scroll
+            .documentView()
+            .unwrap()
+            .downcast::<NSTextView>()
+            .unwrap();
+        view.setRichText(false);
+        view.setEditable(editable);
+        view.setSelectable(true);
+        view.setAllowsUndo(editable);
+        view.setContinuousSpellCheckingEnabled(false);
+        view.setAutomaticQuoteSubstitutionEnabled(false);
+        view.setAutomaticDashSubstitutionEnabled(false);
+        view.setAutomaticSpellingCorrectionEnabled(false);
+        view.setAutomaticTextReplacementEnabled(false);
+        view.setTextContainerInset(NSSize::new(10., 10.));
+        view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12., 0.)));
+        view.setTextColor(Some(&NSColor::textColor()));
+        view.setBackgroundColor(&NSColor::textBackgroundColor());
+        view.setAccessibilityLabel(Some(&NSString::from_str(label)));
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        Self { scroll, view }
+    }
+
+    pub fn mount(&self, parent: &NSView, frame: NSRect) {
+        self.scroll.setFrame(frame);
+        parent.addSubview(&self.scroll);
+    }
+
+    pub fn end(&self) {
+        self.view
+            .scrollRangeToVisible(objc2_foundation::NSRange::new(
+                self.view.string().length(),
+                0,
+            ));
+    }
 }

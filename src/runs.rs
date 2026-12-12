@@ -107,7 +107,7 @@ impl Runs {
         self.selected = self.snapshot.runs.get(index).map(|r| r.dir.clone());
     }
 
-    fn current(&self) -> Option<&Run> {
+    pub fn current(&self) -> Option<&Run> {
         self.snapshot
             .runs
             .iter()
@@ -384,27 +384,21 @@ impl Runs {
         let doc = scroll(root, area, height);
         let width = doc.bounds().size.width;
         let caption = format!("{} / {}", run.task, run.round);
-        let mut edge = width - 81.;
-        for (file, title) in [("report.md", "Открыть отчёт"), ("events.jsonl", "Журнал")]
+        let mut edge = width - 183.;
+        d.button(&doc, rect(edge, 20., 96., 32.), "Журнал", Action::Journal);
+        if run
+            .dir
+            .join("report.md")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
         {
-            if file == "events.jsonl" && run.state == State::Complete {
-                continue;
-            }
-            if run
-                .dir
-                .join(file)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file())
-            {
-                let size = if file == "report.md" { 130. } else { 86. };
-                d.button(
-                    &doc,
-                    rect(edge - size, 20., size, 32.),
-                    title,
-                    Action::Artifact(file),
-                );
-                edge -= size + 6.;
-            }
+            edge -= 137.;
+            d.button(
+                &doc,
+                rect(edge, 20., 131., 32.),
+                "Открыть отчёт",
+                Action::Artifact("report.md"),
+            );
         }
         text(&doc, rect(30., 19., edge - 40., 34.), &caption, 23., true);
         d.icon(

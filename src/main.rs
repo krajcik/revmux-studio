@@ -1,4 +1,7 @@
+mod documents;
 mod editor;
+use documents::{Cmd, Documents};
+mod journal;
 mod runs;
 mod ui;
 
@@ -17,10 +20,16 @@ use ui::*;
 #[derive(Clone, Copy)]
 enum Action {
     Home,
+    Theme,
     Edit,
     History,
+    Texts,
+    Document(Cmd),
     ChooseDefault(usize),
     ToggleEvents,
+    Journal,
+    LogEnd,
+    FilterLog(usize),
     Project,
     Global,
     Reload,
@@ -63,6 +72,7 @@ define_class!(
             let app = NSApplication::sharedApplication(mtm);
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
             menu(&app, self);
+            apply_theme(&app);
             let mut session = Session::new(self);
             session.draw(self);
             session.window.makeKeyAndOrderFront(None);
@@ -102,14 +112,22 @@ define_class!(
         }
     }
 
+    unsafe impl NSTextDelegate for Delegate {
+        #[unsafe(method(textDidChange:))]
+        fn text_changed(&self,_:&NSNotification) {
+            self.with_session(|s| if let Some(docs)=&mut s.docs { docs.edited(); });
+        }
+    }
+    unsafe impl NSTextViewDelegate for Delegate {}
+
     impl Delegate {
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSControl) {
             let action = self.actions().borrow().get(sender.tag() as usize).copied();
             if let Some(action) = action {
                 let action=if let Some(picker)=sender.downcast_ref::<NSPopUpButton>() {
-                    let index=picker.indexOfSelectedItem() as usize;
-                    match action {Action::Profile(_)=>Action::Profile(index),Action::ChooseDefault(_)=>Action::ChooseDefault(index),other=>other}
+                    let Ok(index)=usize::try_from(picker.indexOfSelectedItem()) else {return;};
+                    action.selected(index)
                 } else {action};
                 self.with_session(|s| s.act(self, action));
             }
@@ -121,6 +139,21 @@ define_class!(
                 let loaded=s.editor.finish(self.mtm());
                 if loaded && let Some(root)=s.editor.project_archive(){s.runs.add_root(root);}
                 let changed=s.runs.update();
+                if let Some(docs)=&mut s.docs {
+                    if docs.finish(self.mtm()) { s.draw(self); }
+                    return;
+                }
+                if let Some(log)=&mut s.journal {
+                    log.update();
+                    if let Some(run)=s.runs.current() && log.sync_sources(run) {s.draw(self);}
+                    return;
+                }
+                if s.page==Page::Edit
+                    && !s.window.firstResponder().is_some_and(|v|v.downcast_ref::<NSTextView>().is_some())
+                    && s.editor.update_models() {
+                    s.capture(); s.draw(self);
+                    return;
+                }
                 if loaded && matches!(s.page,Page::Home|Page::Edit) || changed && s.page!=Page::Edit {
                     s.remember_scroll();
                     s.draw(self);
@@ -128,12 +161,32 @@ define_class!(
             });
         }
 
+        #[unsafe(method(theme:))]
+        fn theme(&self, item:&NSMenuItem) {
+            objc2_foundation::NSUserDefaults::standardUserDefaults().setInteger_forKey(item.tag(),ns_string!("StudioTheme"));
+            apply_theme(&NSApplication::sharedApplication(self.mtm()));
+        }
+
         #[unsafe(method(saveProfile:))]
         fn save(&self, _: &NSMenuItem) {
-            self.with_session(|s| if s.page==Page::Edit { s.act(self, Action::Save); });
+            self.with_session(|s| match s.page { Page::Edit=>s.act(self,Action::Save),Page::Texts=>s.act(self,Action::Document(Cmd::Save)),_=>() });
         }
     }
 );
+
+impl Action {
+    fn selected(self, index: usize) -> Self {
+        match self {
+            Action::Profile(_) => Action::Profile(index),
+            Action::ChooseDefault(_) => Action::ChooseDefault(index),
+            Action::FilterLog(_) => Action::FilterLog(index),
+            Action::Document(Cmd::Kind(_)) => Action::Document(Cmd::Kind(index)),
+            Action::Document(Cmd::Select(_)) => Action::Document(Cmd::Select(index)),
+            Action::Document(Cmd::Field(_)) => Action::Document(Cmd::Field(index)),
+            other => other,
+        }
+    }
+}
 
 impl Delegate {
     fn actions(&self) -> &RefCell<Vec<Action>> {
@@ -152,6 +205,10 @@ impl Delegate {
     fn can_close(&self) -> bool {
         let mut ok = false;
         self.with_session(|s| {
+            if let Some(docs) = &s.docs {
+                ok = docs.can_leave(self.mtm());
+                return;
+            }
             if s.editor.busy() && s.editor.draft.is_some() {
                 alert(
                     self.mtm(),
@@ -184,7 +241,7 @@ fn menu(app: &NSApplication, d: &Delegate) {
         (
             "Файл",
             vec![
-                ("Сохранить профиль", sel!(saveProfile:), "s"),
+                ("Сохранить", sel!(saveProfile:), "s"),
                 ("Закрыть окно", sel!(performClose:), "w"),
             ],
         ),
@@ -218,7 +275,48 @@ fn menu(app: &NSApplication, d: &Delegate) {
         bar.addItem(&root);
         root.setSubmenu(Some(&submenu));
     }
+    let item = NSMenuItem::new(d.mtm());
+    item.setTag(100);
+    let theme = NSMenu::initWithTitle(NSMenu::alloc(d.mtm()), ns_string!("Вид"));
+    for (i, label) in ["Как в системе", "Светлая тема", "Тёмная тема"]
+        .iter()
+        .enumerate()
+    {
+        let option = unsafe {
+            theme.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str(label),
+                Some(sel!(theme:)),
+                ns_string!(""),
+            )
+        };
+        option.setTag(i as isize);
+        unsafe { option.setTarget(Some(d)) };
+    }
+    bar.addItem(&item);
+    item.setSubmenu(Some(&theme));
     app.setMainMenu(Some(&bar));
+}
+
+fn apply_theme(app: &NSApplication) {
+    let mode = objc2_foundation::NSUserDefaults::standardUserDefaults()
+        .integerForKey(ns_string!("StudioTheme"));
+    let appearance = match mode {
+        1 => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+        2 => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+        _ => None,
+    };
+    app.setAppearance(appearance.as_deref());
+    if let Some(menu) = app
+        .mainMenu()
+        .and_then(|bar| bar.itemWithTag(100))
+        .and_then(|item| item.submenu())
+    {
+        for i in 0..3 {
+            if let Some(item) = menu.itemAtIndex(i) {
+                item.setState((i == mode) as isize);
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -227,6 +325,8 @@ enum Page {
     Edit,
     History,
     Run,
+    Journal,
+    Texts,
 }
 
 struct Session {
@@ -235,10 +335,12 @@ struct Session {
 
     editor: Editor,
     runs: Runs,
+    docs: Option<Documents>,
+    journal: Option<journal::Journal>,
     page: Page,
     back: Page,
     detail: Option<Id<NSView>>,
-    offsets: [f64; 4],
+    offsets: [f64; 6],
 }
 
 impl Session {
@@ -301,10 +403,12 @@ impl Session {
 
             editor,
             runs,
+            docs: None,
+            journal: None,
             page: Page::Home,
             back: Page::Home,
             detail: None,
-            offsets: [0.; 4],
+            offsets: [0.; 6],
         }
     }
 
@@ -326,8 +430,40 @@ impl Session {
         self.capture();
         let old = self.editor.draft.as_ref().map(|p| p.name.clone());
         match action {
+            Action::Texts => match self.editor.documents(d.mtm()) {
+                Ok(docs) => {
+                    self.docs = Some(docs);
+                    self.page = Page::Texts;
+                }
+                Err(message) => {
+                    alert(d.mtm(), "Редактор текстов", &message).runModal();
+                }
+            },
+            Action::Document(cmd) => {
+                if let Some(docs) = &mut self.docs
+                    && let Err(message) = docs.act(d.mtm(), cmd)
+                {
+                    alert(d.mtm(), "Документ не изменён", &message).runModal();
+                }
+            }
+            Action::Home if self.page == Page::Texts => {
+                if !self
+                    .docs
+                    .as_ref()
+                    .is_some_and(|docs| docs.can_leave(d.mtm()))
+                {
+                    return;
+                }
+                if self.docs.take().is_some_and(|docs| docs.changed) {
+                    let _ = self.editor.act(d.mtm(), Action::Reload);
+                }
+                self.page = Page::Edit;
+            }
             Action::Home => {
-                self.page = if self.page == Page::Run {
+                self.page = if self.page == Page::Journal {
+                    self.journal = None;
+                    Page::Run
+                } else if self.page == Page::Run {
                     self.back
                 } else {
                     Page::Home
@@ -337,7 +473,38 @@ impl Session {
                 self.editor.resume();
                 self.page = Page::Edit;
             }
+            Action::Theme => {
+                let app = NSApplication::sharedApplication(d.mtm());
+                if let Some(menu) = app
+                    .mainMenu()
+                    .and_then(|bar| bar.itemWithTag(100))
+                    .and_then(|item| item.submenu())
+                {
+                    menu.popUpMenuPositioningItem_atLocation_inView(
+                        None,
+                        NSPoint::new(self.root.bounds().size.width - 172., 76.),
+                        Some(&self.root),
+                    );
+                }
+            }
             Action::History => self.page = Page::History,
+            Action::Journal => {
+                if let Some(r) = self.runs.current() {
+                    self.journal = Some(journal::Journal::new(d.mtm(), r));
+                    self.page = Page::Journal;
+                }
+            }
+            Action::FilterLog(i) => {
+                if let Some(log) = &mut self.journal {
+                    log.select(i);
+                }
+            }
+            Action::LogEnd => {
+                if let Some(log) = &self.journal {
+                    log.end();
+                }
+                return;
+            }
             Action::ToggleEvents => self.runs.events_open = !self.runs.events_open,
             Action::Run(i) => {
                 self.runs.select(i);
@@ -375,6 +542,11 @@ impl Session {
             }
         }
         self.draw(d);
+        if matches!(action, Action::Document(Cmd::Insert))
+            && let Some(docs) = &self.docs
+        {
+            docs.focus();
+        }
         if matches!(
             action,
             Action::AddAgent | Action::Expand(_) | Action::Advanced
@@ -404,6 +576,8 @@ impl Session {
                 self.runs.list(parent, d, w, h, false)
             }
             Page::History => self.runs.list(parent, d, w, h, true),
+            Page::Texts => self.docs.as_mut().unwrap().draw(parent, d, w, h),
+            Page::Journal => self.journal.as_ref().unwrap().draw(parent, d, w, h),
             Page::Run => self.runs.draw(parent, d, w, h, self.back == Page::History),
             Page::Edit => self.editor.draw(parent, d, w, h),
         };
