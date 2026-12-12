@@ -128,6 +128,9 @@ define_class!(
                 let action=if let Some(picker)=sender.downcast_ref::<NSPopUpButton>() {
                     let Ok(index)=usize::try_from(picker.indexOfSelectedItem()) else {return;};
                     action.selected(index)
+                } else if let Some(stages)=sender.downcast_ref::<NSSegmentedControl>() {
+                    let Ok(index)=usize::try_from(stages.selectedSegment()) else { return; };
+                    action.selected(index)
                 } else {action};
                 self.with_session(|s| s.act(self, action));
             }
@@ -371,7 +374,10 @@ impl Session {
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(ns_string!("RevMux Studio"));
+        window.setTitle(&NSString::from_str(concat!(
+            "RevMux Studio ",
+            env!("CARGO_PKG_VERSION")
+        )));
         window.setContentMinSize(NSSize::new(660., 415.));
         let root = canvas(mtm, frame);
         window.setContentView(Some(&root));
