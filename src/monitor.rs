@@ -9,6 +9,7 @@ pub struct Snapshot {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Run {
+    pub metrics: crate::metrics::Metrics,
     pub dir: PathBuf,
     pub task: String,
     pub round: String,
