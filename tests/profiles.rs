@@ -302,3 +302,45 @@ fn partial_override_keeps_inheriting_model_and_effort() {
     assert_eq!(resolved["roster"][0]["model"], "different");
     assert_eq!(resolved["roster"][0]["effort"], "medium");
 }
+
+#[test]
+fn form_submits_the_exact_published_bytes_to_cli() {
+    let (tmp, mut target) = setup();
+    let root = tmp.path().canonicalize().unwrap();
+    target.project = None;
+    target.cli = root.join("cli");
+    fs::write(
+        &target.cli,
+        r#"#!/bin/sh
+if [ "$3" = --tasks-dir ]; then
+    cp "$2/prompts/profiles/copy.md" "${0%/*}/checked" || exit 1
+fi
+exec /opt/homebrew/bin/revmux "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&target.cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = target.config_dir.join("prompts/profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    let body = b"literal {{ SCOPE }}, token {{SCOPE}}\r\n\x00\xffend";
+    let original = [
+        b"---\r\n{model: codex, agents: [{name: review, lenses: [bugs]}]}\r\n---\r\n".as_slice(),
+        body,
+    ]
+    .concat();
+    fs::write(profiles.join("original.md"), &original).unwrap();
+    let c = target.load().unwrap();
+    let mut form = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "original")
+        .unwrap()
+        .clone();
+    form.name = "copy".into();
+    form.description = "new description".into();
+    c.save("original", &form).unwrap();
+    let published = fs::read(profiles.join("copy.md")).unwrap();
+    assert!(published.ends_with(body));
+    assert_eq!(fs::read(root.join("checked")).unwrap(), published);
+    assert_eq!(fs::read(profiles.join("original.md")).unwrap(), original);
+}

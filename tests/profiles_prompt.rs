@@ -1,5 +1,9 @@
 use revmux_mac::profiles::{Kind, Target};
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+};
 
 fn setup() -> (tempfile::TempDir, Target) {
     let tmp = tempfile::tempdir().unwrap();
@@ -180,7 +184,9 @@ fn validate_uses_real_stage_and_lens_overrides_without_reading_body_on_load() {
         "no YAML or final newline",
     )
     .unwrap();
-    let text = PROFILE.replace("[bugs]", "[private]");
+    let text = PROFILE
+        .replace("[bugs]", "[private]")
+        .replace("stages: {verify: codex}\r\n", "model: codex\r\n");
     fs::write(user.config_dir.join("prompts/profiles/custom.md"), &text).unwrap();
     fs::write(
         user.config_dir.join("prompts/verify.md"),
@@ -190,6 +196,10 @@ fn validate_uses_real_stage_and_lens_overrides_without_reading_body_on_load() {
     let c = user.load().unwrap();
     let custom = c.prompt(Kind::Profile, "custom").unwrap();
     c.validate_prompt(&custom, "custom", &custom.text).unwrap();
+    let form = c.profiles.iter().find(|p| p.name == "custom").unwrap();
+    assert_eq!(form.verify.as_ref().unwrap().executor, "agy");
+    // save compares the staged runner with the effective runner from the real CLI.
+    c.save("custom", form).unwrap();
     let lens = c.prompt(Kind::Lens, "private").unwrap();
     c.validate_prompt(
         &lens,
@@ -287,4 +297,97 @@ fn tempdir_alias_allows_builtin_open_validate_and_save() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn variable_diagnostic_identifies_only_the_template_on_its_source_line() {
+    let (_tmp, user) = setup();
+    let c = user.load().unwrap();
+    let profile = c.prompt(Kind::Profile, "focused").unwrap();
+    let text = format!(
+        "{PROFILE}private text {{literal}} {{ SCOPE }}\r\nsecret: {{{{UX_UNKNOWN_1212}}}}\r\n"
+    );
+    let err = c.validate_prompt(&profile, "copy", &text).unwrap_err();
+    assert!(
+        err.contains("Строка 9.") && err.contains("{{UX_UNKNOWN_1212}}"),
+        "{err}"
+    );
+    assert!(!err.contains("secret") && !err.contains("private"));
+    let err = c
+        .validate_prompt(
+            &profile,
+            "copy",
+            &text.replace("UX_UNKNOWN_1212", "private_value"),
+        )
+        .unwrap_err();
+    assert!(err.contains("WORKDIR") && !err.contains("private_value"));
+}
+
+#[test]
+fn removed_lens_prevents_form_and_markdown_publication() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    for markdown in [false, true] {
+        let (tmp, mut target) = setup();
+        let root = tmp.path().canonicalize().unwrap();
+        target.cli = root.join("cli");
+        let profiles = target.config_dir.join("prompts/profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let lenses = target.config_dir.join("lenses");
+        fs::create_dir(&lenses).unwrap();
+        fs::write(lenses.join("local.md"), "local").unwrap();
+        // Pause after the live CLI has read the settings, before it exits.
+        fs::write(
+            &target.cli,
+            r#"#!/bin/sh
+root=${0%/*}
+if [ "$2" = "$root/user" ] && [ "$3" = config ] && [ -f "$root/armed" ]; then
+    /opt/homebrew/bin/revmux "$@" || exit $?
+    touch "$root/ready"
+    while [ -f "$root/armed" ]; do sleep 0.02; done
+    exit 0
+fi
+exec /opt/homebrew/bin/revmux "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&target.cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let c = target.load().unwrap();
+        fs::write(root.join("armed"), "").unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                if markdown {
+                    let p = c.prompt(Kind::Profile, "focused").unwrap();
+                    c.save_prompt(&p, "copy", &PROFILE.replace("[bugs]", "[local]"))
+                } else {
+                    let mut p = c
+                        .profiles
+                        .iter()
+                        .find(|p| p.name == "focused")
+                        .unwrap()
+                        .clone();
+                    p.name = "copy".into();
+                    p.agents[0].lenses = vec!["local".into()];
+                    c.save("focused", &p)
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !root.join("ready").exists() && !writer.is_finished() && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let dir = fs::File::open(&profiles).unwrap();
+            let lock = unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            let lock_error = std::io::Error::last_os_error();
+            drop(dir);
+            fs::remove_file(lenses.join("local.md")).unwrap();
+            fs::remove_file(root.join("armed")).unwrap();
+            assert!(root.join("ready").exists());
+            assert_eq!(lock, -1);
+            assert_eq!(lock_error.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(writer.join().unwrap().unwrap_err().contains("изменились"));
+        });
+        assert_eq!(fs::read_dir(profiles).unwrap().count(), 0);
+    }
 }

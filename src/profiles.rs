@@ -55,8 +55,10 @@ use serde_yaml_ng::Value as Y;
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
+    os::unix::fs::{FileExt, PermissionsExt},
     path::Path,
-    process::Command,
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    time::{Duration, Instant},
 };
 use storage::{Stamp, open, stamp};
 
@@ -183,7 +185,52 @@ fn effective(j: &J, y: &Y, source: &str) -> Res<Profile> {
 fn temp_dir() -> Res<tempfile::TempDir> {
     // Keep our own temporary paths usable when TMPDIR itself is a symlink.
     let parent = std::env::temp_dir().canonicalize().map_err(|_| IO)?;
-    tempfile::tempdir_in(parent).map_err(|_| IO.into())
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(|_| IO.into())
+}
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn wait_cli(mut child: Child, timeout: Duration) -> Res<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|_| IO)? {
+            return Ok(status);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            child.kill().map_err(|_| IO)?;
+            child.wait().map_err(|_| IO)?;
+            return Err("Истекло время ожидания RevMux.".into());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+fn cli_output(command: &mut Command, timeout: Duration) -> Res<Output> {
+    // Anonymous files let the child write either stream without filling a pipe.
+    let stdout = tempfile::tempfile().map_err(|_| IO)?;
+    let stderr = tempfile::tempfile().map_err(|_| IO)?;
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone().map_err(|_| IO)?)
+        .stderr(stderr.try_clone().map_err(|_| IO)?)
+        .spawn()
+        .map_err(|_| "Не удалось запустить RevMux.")?;
+    let status = wait_cli(child, timeout)?;
+    let read = |f: fs::File| -> Res<Vec<u8>> {
+        let size = f.metadata().map_err(|_| IO)?.len();
+        let mut bytes = vec![0; usize::try_from(size).map_err(|_| IO)?];
+        f.read_exact_at(&mut bytes, 0).map_err(|_| IO)?;
+        Ok(bytes)
+    };
+    Ok(Output {
+        status,
+        stdout: read(stdout)?,
+        stderr: read(stderr)?,
+    })
 }
 
 impl Target {
@@ -197,17 +244,14 @@ impl Target {
         c.current_dir(cwd).arg("--config-dir").arg(&self.config_dir);
         c
     }
-    fn config(&self, cwd: &Path, tasks: Option<&Path>) -> Res<J> {
+    fn config(&self, cwd: &Path, tasks: Option<&Path>, document: Option<(&Path, &[u8])>) -> Res<J> {
         let mut c = self.command(cwd);
         if let Some(t) = tasks {
             c.arg("--tasks-dir").arg(t);
         }
-        let out = c
-            .arg("config")
-            .output()
-            .map_err(|_| "Не удалось запустить RevMux.")?;
+        let out = cli_output(c.arg("config"), CLI_TIMEOUT)?;
         if !out.status.success() {
-            return Err(prompt::cli_error(&out.stderr).into());
+            return Err(prompt::cli_error(&out.stderr, document));
         }
         serde_json::from_slice(&out.stdout).map_err(|_| FORMAT.into())
     }
@@ -220,14 +264,12 @@ impl Target {
             .iter()
             .map(|p| storage::bytes(&p.join("config")))
             .collect::<Res<Vec<_>>>()?;
-        let config = self.config(cwd, None)?;
+        let config = self.config(cwd, None, None)?;
         let built = neutral.join("built");
-        let out = self
-            .command(&neutral)
-            .arg("--dump-defaults")
-            .arg(&built)
-            .output()
-            .map_err(|_| IO)?;
+        let out = cli_output(
+            self.command(&neutral).arg("--dump-defaults").arg(&built),
+            CLI_TIMEOUT,
+        )?;
         if !out.status.success() {
             return Err("RevMux не выдал встроенные шаблоны.".into());
         }
@@ -268,7 +310,7 @@ impl Target {
             config_dir: built,
             project: None,
         }
-        .config(&neutral, None)?;
+        .config(&neutral, None, None)?;
         let mut built_in_models = Vec::new();
         for profile in items(&defaults["profiles"])? {
             for item in std::iter::once(&profile["runner"])
@@ -421,6 +463,8 @@ fn put(root: &Path, rel: &Path, data: &[u8]) -> Res<()> {
         .and_then(|()| fs::write(p, data))
         .map_err(|_| IO.into())
 }
+type Inputs = Vec<(PathBuf, Option<Stamp>)>;
+
 impl Catalog {
     fn validate(&self, p: &Profile) -> Res<()> {
         safe_name(&p.name)?;
@@ -450,7 +494,7 @@ impl Catalog {
         }
         Ok(())
     }
-    fn unchanged(&self) -> Res<()> {
+    fn unchanged(&self, inputs: &Inputs) -> Res<()> {
         let now = self.target.load()?;
         if self.lenses != now.lenses
             || self.configs != now.configs
@@ -461,6 +505,11 @@ impl Catalog {
         {
             return Err(CHANGED.into());
         }
+        for (path, expected) in inputs {
+            if storage::prompt(path)?.as_ref().map(stamp).transpose()? != *expected {
+                return Err(CHANGED.into());
+            }
+        }
         Ok(())
     }
     // Mirror only settings that affect profile resolution. Never traverse the task archive.
@@ -469,7 +518,8 @@ impl Catalog {
         document: Option<(&Path, &[u8])>,
         chosen: Option<&str>,
         default_config: Option<&[u8]>,
-    ) -> Res<J> {
+    ) -> Res<(J, Inputs)> {
+        let mut inputs = Inputs::new();
         let tmp = temp_dir()?;
         let cwd = tmp.path().join("project");
         fs::create_dir(&cwd).map_err(|_| IO)?;
@@ -499,7 +549,11 @@ impl Catalog {
             .chain(["prompts/verify.md".into(), "prompts/synthesis.md".into()])
         {
             for (i, root) in roots.iter().enumerate().rev() {
-                if let Some(f) = storage::prompt(&root.join(&rel))? {
+                let path = root.join(&rel);
+                let file = storage::prompt(&path)?;
+                // A new override in a previously empty layer also invalidates the check.
+                inputs.push((path, file.as_ref().map(stamp).transpose()?));
+                if let Some(f) = file {
                     let mut r = BufReader::new(f);
                     let first = r.fill_buf().map_err(|_| IO)?;
                     let starts = first.starts_with(b"---\n") || first.starts_with(b"---\r\n");
@@ -539,16 +593,20 @@ impl Catalog {
             config_dir: user,
             project: Some(cwd.clone()),
         };
-        target.config(&cwd, Some(&tmp.path().join("archive")))
+        let config = target.config(&cwd, Some(&tmp.path().join("archive")), document)?;
+        Ok((config, inputs))
     }
-    fn check(&self, candidate: &Profile, h: &Y, default_config: Option<&[u8]>) -> Res<()> {
+    fn check(
+        &self,
+        candidate: &Profile,
+        h: &Y,
+        data: Option<&[u8]>,
+        default_config: Option<&[u8]>,
+    ) -> Res<Inputs> {
         let chosen = candidate.name.as_str();
         let filename = Kind::Profile.relative(chosen);
-        let data = encode(h)?;
-        let c = self.staged_config(
-            default_config
-                .is_none()
-                .then_some((filename.as_path(), data.as_slice())),
+        let (c, inputs) = self.staged_config(
+            data.map(|data| (filename.as_path(), data)),
             default_config.is_none().then_some(chosen),
             default_config,
         )?;
@@ -564,7 +622,7 @@ impl Catalog {
         {
             return Err("RevMux разрешил настройки иначе. Запись отменена.".into());
         }
-        Ok(())
+        Ok(inputs)
     }
     pub fn save(&self, original: &str, edited: &Profile) -> Res<()> {
         self.validate(edited)?;
@@ -583,7 +641,6 @@ impl Catalog {
             .ok_or(FORMAT)?;
         let d = self.documents.get(original).ok_or(FORMAT)?;
         let h = edit_header(old, edited, d.header.clone())?;
-        self.check(edited, &h, None)?;
         let mut f = storage::prompt(&d.path)?.ok_or(CHANGED)?;
         if stamp(&f)? != d.version {
             return Err(CHANGED.into());
@@ -600,13 +657,14 @@ impl Catalog {
             .last()
             .ok_or(IO)?
             .join(format!("prompts/profiles/{}.md", edited.name));
-        self.unchanged()?;
+        let inputs = self.check(edited, &h, Some(&data), None)?;
         storage::publish(
             &dest,
             &data,
             (d.path == dest).then_some(raw.as_slice()),
             Some(&f),
             Some((&d.path, &d.version)),
+            || self.unchanged(&inputs),
         )
     }
     pub fn set_default(&self, name: &str) -> Res<()> {
@@ -619,8 +677,45 @@ impl Catalog {
         let expected = self.configs.last().ok_or(IO)?.as_deref();
         let new = choose(expected.unwrap_or_default(), name)?;
         let document = self.documents.get(name).ok_or(CHANGED)?;
-        self.check(profile, &document.header, Some(&new))?;
-        self.unchanged()?;
-        storage::publish(&dest, &new, expected, open(&dest)?.as_ref(), None)
+        let inputs = self.check(profile, &document.header, None, Some(&new))?;
+        storage::publish(&dest, &new, expected, open(&dest)?.as_ref(), None, || {
+            self.unchanged(&inputs)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_output_captures_both_streams_larger_than_a_pipe() {
+        let dir = temp_dir().unwrap();
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(dir.path()).args([
+            "-c",
+            "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2",
+        ]);
+        let output = cli_output(&mut command, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 262144);
+        assert_eq!(output.stderr.len(), 262144);
+    }
+
+    #[test]
+    fn cli_timeout_reaps_its_child() {
+        let child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let error = wait_cli(child, Duration::ZERO).unwrap_err();
+        assert!(error.contains("Истекло время"));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }

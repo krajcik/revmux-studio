@@ -167,10 +167,11 @@ fn backup(dir: &File, tmp: &CStr) -> Res<()> {
         match rename(dir, tmp, &bak, libc::RENAME_EXCL) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                return Err(
-                    "Файл заменён. Старая версия осталась в файле .revmux-mac-*.tmp.".into(),
-                );
+            Err(e) => {
+                return Err(format!(
+                    "Файл заменён. Не удалось переместить предыдущую версию из {} в резервную копию: {e}. Перечитайте документ.",
+                    tmp.to_string_lossy()
+                ));
             }
         }
     }
@@ -186,17 +187,28 @@ fn finish_swap(
     data: &[u8],
 ) -> Res<()> {
     // A writer outside our lock can replace the file between comparison and swap.
-    if matches_file(dir, tmp, old, expected)? {
+    if matches_file(dir, tmp, old, expected) == Ok(true) {
         return backup(dir, tmp);
     }
-    if matches_file(dir, key, out, data)? {
-        rename(dir, tmp, key, libc::RENAME_SWAP).map_err(|_| IO)?;
-        if matches_file(dir, tmp, out, data)? {
-            unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
-            return Err(CHANGED.into());
-        }
+    let recovery = tmp.to_string_lossy();
+    if matches_file(dir, key, out, data) != Ok(true) {
+        return Err(format!(
+            "После записи документ изменился или недоступен. Проверьте документ и {recovery}."
+        ));
     }
-    backup(dir, tmp)?;
+    rename(dir, tmp, key, libc::RENAME_SWAP).map_err(|e| {
+        format!("Файл заменён. Не удалось вернуть предыдущую версию: {e}. Проверьте документ и {recovery}.")
+    })?;
+    if matches_file(dir, tmp, out, data) != Ok(true) {
+        return Err(format!(
+            "При восстановлении документ изменился. Проверьте документ и {recovery}."
+        ));
+    }
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) } != 0 {
+        return Err(format!(
+            "Предыдущая версия возвращена. Проверьте временный файл {recovery}."
+        ));
+    }
     Err(CHANGED.into())
 }
 
@@ -232,6 +244,7 @@ pub(super) fn publish(
     expected: Option<&[u8]>,
     source: Option<&File>,
     guard: Option<(&Path, &Stamp)>,
+    check: impl FnOnce() -> Res<()>,
 ) -> Res<()> {
     let parent = path.parent().ok_or(IO)?;
     let dir = directory(parent, true)?.ok_or(IO)?;
@@ -264,6 +277,7 @@ pub(super) fn publish(
         out.set_modified(std::time::SystemTime::now())
             .map_err(|_| IO)?;
         out.sync_all().map_err(|_| IO)?;
+        check()?;
         if let Some((path, version)) = guard
             && stamp(&open(path)?.ok_or(CHANGED)?)? != *version
         {
@@ -318,13 +332,13 @@ fn creation_distinguishes_conflict_from_io_failure() {
     let path = temp.path().join("config");
     std::fs::write(&path, b"original").unwrap();
     assert_eq!(
-        publish(&path, b"new", None, None, None).unwrap_err(),
+        publish(&path, b"new", None, None, None, || Ok(())).unwrap_err(),
         CHANGED
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     let too_long = temp.path().join("x".repeat(1024));
     assert_eq!(
-        publish(&too_long, b"new", None, None, None).unwrap_err(),
+        publish(&too_long, b"new", None, None, None, || Ok(())).unwrap_err(),
         IO
     );
 }
@@ -347,12 +361,65 @@ fn inherited_source_changed_while_destination_locked() {
     let dir = File::open(project).unwrap();
     lock(&dir).unwrap();
     thread::scope(|scope| {
-        let writer =
-            scope.spawn(|| publish(&dest, b"candidate", None, Some(&f), Some((&src, &version))));
+        let writer = scope.spawn(|| {
+            publish(
+                &dest,
+                b"candidate",
+                None,
+                Some(&f),
+                Some((&src, &version)),
+                || Ok(()),
+            )
+        });
         std::fs::write(&src, b"external").unwrap();
         drop(dir);
         assert_eq!(writer.join().unwrap().unwrap_err(), CHANGED);
     });
     assert!(!dest.exists());
     assert_eq!(std::fs::read(src).unwrap(), b"external");
+}
+
+#[cfg(test)]
+#[test]
+fn displaced_symlink_is_restored_without_following_it() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = File::open(temp.path()).unwrap();
+    let path = temp.path().join("lens.md");
+    let old = tempfile::tempfile().unwrap();
+    let (tmp, mut out) = fresh(&dir).unwrap();
+    out.write_all(b"draft").unwrap();
+    let target = temp.path().join("other");
+    std::fs::write(&target, b"other document").unwrap();
+    symlink(&target, &path).unwrap();
+    rename(&dir, &tmp, c"lens.md", libc::RENAME_SWAP).unwrap();
+    let err = finish_swap(&dir, c"lens.md", &tmp, &old, b"old", &out, b"draft").unwrap_err();
+    assert_eq!(err, CHANGED);
+    assert_eq!(std::fs::read_link(&path).unwrap(), target);
+    assert_eq!(std::fs::read(target).unwrap(), b"other document");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn failed_rollback_reports_the_write_and_retains_a_later_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = File::open(temp.path()).unwrap();
+    let old = tempfile::tempfile().unwrap();
+    let path = temp.path().join("lens.md");
+    std::fs::write(&path, b"draft").unwrap();
+    let out = File::open(&path).unwrap();
+    let missing = c".revmux-mac-missing.tmp";
+    let err = finish_swap(&dir, c"lens.md", missing, &old, b"old", &out, b"draft").unwrap_err();
+    assert!(err.contains("Файл заменён") && err.contains("Не удалось вернуть"));
+    assert!(err.contains(missing.to_str().unwrap()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"draft");
+
+    let previous = temp.path().join(missing.to_str().unwrap());
+    std::fs::write(&previous, b"earlier edit").unwrap();
+    std::fs::write(&path, b"later edit").unwrap();
+    let err = finish_swap(&dir, c"lens.md", missing, &old, b"old", &out, b"draft").unwrap_err();
+    assert!(err.contains(missing.to_str().unwrap()));
+    assert_eq!(std::fs::read(path).unwrap(), b"later edit");
+    assert_eq!(std::fs::read(previous).unwrap(), b"earlier edit");
 }

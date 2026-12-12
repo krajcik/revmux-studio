@@ -51,8 +51,47 @@ pub(super) fn resolve(
 const VARIABLES: &str =
     "Допустимые подстановки: {{SCOPE}}, {{GOAL}}, {{PROFILE}}, {{CONTEXT}}, {{WORKDIR}}.";
 
-pub(super) fn cli_error(stderr: &[u8]) -> &'static str {
+fn variable_error(document: &[u8], at: usize, token: &str) -> String {
+    let line = 1 + document[..at].iter().filter(|&&b| b == b'\n').count();
+    format!("Строка {line}. Недопустимая подстановка {token}. {VARIABLES}")
+}
+
+fn unknown_variable(stderr: &str, path: &Path, document: &[u8]) -> Option<String> {
+    let tail = stderr
+        .strip_prefix("error: load prompts: ")?
+        .strip_prefix(path.to_str()?)?
+        .strip_prefix(": unknown variable {{")?;
+    let (name, _) = tail.split_once("}}, vocabulary is ")?;
+    if name.len() > 32
+        || !name.as_bytes().first()?.is_ascii_uppercase()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return None;
+    }
+    let token = format!("{{{{{name}}}}}");
+    let mut body = document;
+    if body.starts_with(b"---\n") || body.starts_with(b"---\r\n") {
+        header(&mut body).ok()?;
+    }
+    let at = body
+        .windows(token.len())
+        .position(|w| w == token.as_bytes())?;
+    Some(variable_error(
+        document,
+        document.len() - body.len() + at,
+        &token,
+    ))
+}
+
+pub(super) fn cli_error(stderr: &[u8], document: Option<(&Path, &[u8])>) -> String {
     let message = String::from_utf8_lossy(stderr);
+    if let Some((path, document)) = document
+        && let Some(error) = unknown_variable(&message, path, document)
+    {
+        return error;
+    }
     // Go quotes user-supplied operands. A value can itself contain a diagnostics label.
     let mut quoted = false;
     let mut escaped = false;
@@ -116,6 +155,7 @@ pub(super) fn cli_error(stderr: &[u8]) -> &'static str {
                 .map(|(_, text)| *text)
         })
         .unwrap_or("RevMux отклонил настройки.")
+        .into()
 }
 
 fn keys(value: &Y, allowed: &[&str], section: &str) -> Res<()> {
@@ -177,13 +217,21 @@ fn metadata(kind: Kind, text: &str) -> Res<(Y, &str)> {
     Ok((h, &text[text.len() - body.len()..]))
 }
 
-fn validate_body(body: &str) -> Res<()> {
+fn validate_body(document: &str, body: &str) -> Res<()> {
     if body.trim().is_empty() {
         return Err("Введите текст инструкции.".into());
     }
     // RevMux checks token syntax and vocabulary. These two tokens only resolve in later stages.
-    if body.contains("{{FINDINGS}}") || body.contains("{{SOURCES}}") {
-        return Err(VARIABLES.into());
+    if let Some((at, token)) = ["{{FINDINGS}}", "{{SOURCES}}"]
+        .into_iter()
+        .filter_map(|token| body.find(token).map(|at| (at, token)))
+        .min()
+    {
+        return Err(variable_error(
+            document.as_bytes(),
+            document.len() - body.len() + at,
+            token,
+        ));
     }
     Ok(())
 }
@@ -224,6 +272,10 @@ impl Catalog {
     }
 
     pub fn validate_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<()> {
+        self.check_prompt(original, name, text).map(|_| ())
+    }
+
+    fn check_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<Inputs> {
         safe_name(name)?;
         let exists = match original.kind {
             Kind::Profile => self.documents.keys().any(|s| s.eq_ignore_ascii_case(name)),
@@ -233,9 +285,9 @@ impl Catalog {
             return Err("Документ с таким именем уже существует.".into());
         }
         let (h, body) = metadata(original.kind, text)?;
-        validate_body(body)?;
+        validate_body(text, body)?;
         let rel = original.kind.relative(name);
-        let config = self.staged_config(Some((&rel, text.as_bytes())), None, None)?;
+        let (config, inputs) = self.staged_config(Some((&rel, text.as_bytes())), None, None)?;
         if original.kind == Kind::Profile {
             let profile = items(&config["profiles"])?
                 .iter()
@@ -245,12 +297,14 @@ impl Catalog {
         } else if !items(&config["lenses"])?.iter().any(|l| l["name"] == name) {
             return Err(CHANGED.into());
         }
-        Ok(())
+        Ok(inputs)
     }
 
+    /// Если переименование в .bak не удалось, новая версия уже записана.
+    /// Проверьте указанный временный файл с прежней версией. После ошибки
+    /// резервирования или отката перечитайте документ перед новой правкой.
     pub fn save_prompt(&self, original: &Prompt, name: &str, text: &str) -> Res<()> {
-        self.validate_prompt(original, name, text)?;
-        self.unchanged()?;
+        let inputs = self.check_prompt(original, name, text)?;
         let (path, source, mut file) = self.prompt_file(original.kind, &original.name)?;
         if stamp(&file)? != original.version || source != original.source {
             return Err(CHANGED.into());
@@ -274,6 +328,7 @@ impl Catalog {
             (path == dest).then_some(old.as_slice()),
             Some(&file),
             Some((&path, &original.version)),
+            || self.unchanged(&inputs),
         )
     }
 }
