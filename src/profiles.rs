@@ -18,6 +18,7 @@ pub struct Catalog {
     pub default_profile: String,
     pub default_source: String,
     pub tasks_dir: PathBuf,
+    alias_file: aliases::AliasFile,
     target: Target,
     documents: BTreeMap<String, Document>,
     configs: Vec<Option<Vec<u8>>>,
@@ -50,6 +51,7 @@ pub struct Agent {
     pub runner: Option<Runner>,
 }
 
+mod aliases;
 mod prompt;
 pub use prompt::{Kind, Prompt};
 mod storage;
@@ -326,8 +328,11 @@ impl Target {
                 }
             }
         }
+        let alias_file = aliases::AliasFile::load(self)?;
+        alias_file.attach(self, &mut profiles, &documents)?;
         Ok(Catalog {
-            aliases: BTreeMap::new(),
+            aliases: alias_file.aliases.clone(),
+            alias_file,
             profiles,
             built_in_models,
             executors: strings(&config["vocabulary"]["executors"])?,
@@ -498,9 +503,10 @@ impl Catalog {
         }
         Ok(())
     }
-    fn unchanged(&self, inputs: &Inputs) -> Res<()> {
+    fn unchanged(&self, inputs: &[(PathBuf, Option<Stamp>)]) -> Res<()> {
         let now = self.target.load()?;
-        if self.lenses != now.lenses
+        if self.alias_file != now.alias_file
+            || self.lenses != now.lenses
             || self.configs != now.configs
             || self.profiles != now.profiles
             || self.documents.iter().any(|(k, d)| {
@@ -618,7 +624,9 @@ impl Catalog {
             .iter()
             .find(|v| v["name"] == candidate.name)
             .ok_or(FORMAT)?;
-        if effective(j, h, &candidate.source)? != *candidate
+        let mut plain = candidate.clone();
+        aliases::assignments(&mut plain, |_, r| r.alias = None);
+        if effective(j, h, &candidate.source)? != plain
             || !items(&c["knobs"])?
                 .iter()
                 .any(|v| v["name"] == "profile" && v["value"] == chosen)
@@ -628,7 +636,7 @@ impl Catalog {
         }
         Ok(inputs)
     }
-    pub fn save(&self, original: &str, edited: &Profile) -> Res<()> {
+    fn profile_change(&self, original: &str, edited: &Profile) -> Res<(storage::Change, Inputs)> {
         self.validate(edited)?;
         if original != edited.name
             && self
@@ -662,14 +670,16 @@ impl Catalog {
             .ok_or(IO)?
             .join(format!("prompts/profiles/{}.md", edited.name));
         let inputs = self.check(edited, &h, Some(&data), None)?;
-        storage::publish(
-            &dest,
-            &data,
-            (d.path == dest).then_some(raw.as_slice()),
-            Some(&f),
-            Some((&d.path, &d.version)),
-            || self.unchanged(&inputs),
-        )
+        Ok((
+            storage::Change {
+                expected: (dest == d.path).then_some(raw),
+                path: dest,
+                data,
+                source: Some(f),
+                guard: Some((d.path.clone(), d.version.clone())),
+            },
+            inputs,
+        ))
     }
     pub fn set_default(&self, name: &str) -> Res<()> {
         let profile = self

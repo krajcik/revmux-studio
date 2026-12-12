@@ -8,7 +8,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -72,6 +72,7 @@ fn file_at(dir: &File, key: &CStr) -> Res<Option<File>> {
     match at(dir, key, libc::O_RDONLY) {
         Ok(f) if f.metadata().map_err(|_| IO)?.is_file() => Ok(Some(f)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => Err(IO.into()),
         _ => Err("Недоступный файл или символическая ссылка.".into()),
     }
 }
@@ -188,7 +189,7 @@ fn finish_swap(
 ) -> Res<()> {
     // A writer outside our lock can replace the file between comparison and swap.
     if matches_file(dir, tmp, old, expected) == Ok(true) {
-        return backup(dir, tmp);
+        return Ok(());
     }
     let recovery = tmp.to_string_lossy();
     if matches_file(dir, key, out, data) != Ok(true) {
@@ -220,21 +221,179 @@ fn lock(dir: &File) -> Res<()> {
     }
 }
 
-fn lock_parents(dest: &File, source: Option<&File>) -> Res<()> {
-    let Some(source) = source else {
-        return lock(dest);
-    };
-    let id = |f: &File| f.metadata().map(|m| (m.dev(), m.ino())).map_err(|_| IO);
-    match id(source)?.cmp(&id(dest)?) {
-        std::cmp::Ordering::Less => {
-            lock(source)?;
-            lock(dest)
+pub(super) struct Change {
+    pub path: PathBuf,
+    pub data: Vec<u8>,
+    pub expected: Option<Vec<u8>>,
+    pub source: Option<File>,
+    pub guard: Option<(PathBuf, Stamp)>,
+}
+
+struct Staged<'a> {
+    change: &'a Change,
+    dir: File,
+    key: CString,
+    tmp: CString,
+    out: File,
+    keep: bool,
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.tmp.as_ptr(), 0) };
         }
-        std::cmp::Ordering::Greater => {
-            lock(dest)?;
-            lock(source)
+    }
+}
+
+impl Staged<'_> {
+    fn verify(&self) -> Res<()> {
+        let c = self.change;
+        if let Some((path, version)) = &c.guard
+            && stamp(&open(path)?.ok_or(CHANGED)?)? != *version
+        {
+            return Err(CHANGED.into());
         }
-        std::cmp::Ordering::Equal => lock(dest),
+        let valid = match &c.expected {
+            Some(bytes) => matches_file(
+                &self.dir,
+                &self.key,
+                c.source.as_ref().ok_or(CHANGED)?,
+                bytes,
+            )?,
+            None => file_at(&self.dir, &self.key)?.is_none(),
+        };
+        if valid { Ok(()) } else { Err(CHANGED.into()) }
+    }
+
+    fn install(&mut self) -> Res<()> {
+        self.verify()?;
+        let c = self.change;
+        let flags = if c.expected.is_some() {
+            libc::RENAME_SWAP
+        } else {
+            libc::RENAME_EXCL
+        };
+        rename(&self.dir, &self.tmp, &self.key, flags).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                CHANGED
+            } else {
+                IO
+            }
+        })?;
+        self.keep = true;
+        if let Some(expected) = &c.expected {
+            finish_swap(
+                &self.dir,
+                &self.key,
+                &self.tmp,
+                c.source.as_ref().ok_or(CHANGED)?,
+                expected,
+                &self.out,
+                &c.data,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self) -> Res<()> {
+        let c = self.change;
+        if !matches_file(&self.dir, &self.key, &self.out, &c.data)? {
+            return Err(CHANGED.into());
+        }
+        let flags = if c.expected.is_some() {
+            libc::RENAME_SWAP
+        } else {
+            libc::RENAME_EXCL
+        };
+        rename(&self.dir, &self.key, &self.tmp, flags).map_err(|_| IO)?;
+        if !matches_file(&self.dir, &self.tmp, &self.out, &c.data)? {
+            rename(&self.dir, &self.tmp, &self.key, flags).map_err(|_| IO)?;
+            return Err(CHANGED.into());
+        }
+        self.keep = false;
+        Ok(())
+    }
+}
+
+// Stage every file first. Directory locks use one inode order across profile and Markdown saves.
+pub(super) fn publish_all(changes: &[Change], check: impl FnOnce() -> Res<()>) -> Res<()> {
+    let mut locks = std::collections::BTreeMap::new();
+    let mut staged = vec![];
+    for c in changes {
+        let dir = directory(c.path.parent().ok_or(IO)?, true)?.ok_or(IO)?;
+        let mut retain = |f: File| -> Res<()> {
+            let m = f.metadata().map_err(|_| IO)?;
+            locks.entry((m.dev(), m.ino())).or_insert(f);
+            Ok(())
+        };
+        retain(dir.try_clone().map_err(|_| IO)?)?;
+        if let Some((path, _)) = &c.guard {
+            retain(directory(path.parent().ok_or(IO)?, false)?.ok_or(CHANGED)?)?;
+        }
+        let key = name(c.path.file_name().ok_or(IO)?)?;
+        let (tmp, out) = fresh(&dir)?;
+        let mut s = Staged {
+            change: c,
+            dir,
+            key,
+            tmp,
+            out,
+            keep: false,
+        };
+        s.out.write_all(&c.data).map_err(|_| IO)?;
+        if let Some(src) = &c.source
+            && unsafe {
+                libc::fcopyfile(
+                    src.as_raw_fd(),
+                    s.out.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    libc::COPYFILE_SECURITY,
+                )
+            } != 0
+        {
+            return Err(IO.into());
+        }
+        s.out
+            .set_modified(std::time::SystemTime::now())
+            .map_err(|_| IO)?;
+        s.out.sync_all().map_err(|_| IO)?;
+        staged.push(s);
+    }
+    for dir in locks.values() {
+        lock(dir)?;
+    }
+    check()?;
+    for s in &staged {
+        s.verify()?;
+    }
+    for i in 0..staged.len() {
+        if let Err(e) = staged[i].install() {
+            let mut errors = vec![e];
+            for s in staged[..i].iter_mut().rev() {
+                if let Err(undo) = s.undo() {
+                    errors.push(format!(
+                        "Не удалось вернуть {}: {undo} Проверьте {}.",
+                        s.key.to_string_lossy(),
+                        s.tmp.to_string_lossy()
+                    ));
+                }
+            }
+            return Err(errors.join(" "));
+        }
+    }
+    let mut errors = vec![];
+    for s in &staged {
+        if s.change.expected.is_some()
+            && let Err(e) = backup(&s.dir, &s.tmp)
+        {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(" "))
     }
 }
 
@@ -246,64 +405,16 @@ pub(super) fn publish(
     guard: Option<(&Path, &Stamp)>,
     check: impl FnOnce() -> Res<()>,
 ) -> Res<()> {
-    let parent = path.parent().ok_or(IO)?;
-    let dir = directory(parent, true)?.ok_or(IO)?;
-    let fd = dir.as_raw_fd();
-    let source_parent = match guard {
-        Some((path, _)) if path.parent() != Some(parent) => {
-            Some(directory(path.parent().ok_or(IO)?, false)?.ok_or(CHANGED)?)
-        }
-        _ => None,
-    };
-    lock_parents(&dir, source_parent.as_ref())?;
-    let key = name(path.file_name().ok_or(IO)?)?;
-    let (tmp, mut out) = fresh(&dir)?;
-    let mut keep = false;
-    let result = (|| {
-        out.write_all(data).map_err(|_| IO)?;
-        if let Some(src) = source
-            && unsafe {
-                libc::fcopyfile(
-                    src.as_raw_fd(),
-                    out.as_raw_fd(),
-                    std::ptr::null_mut(),
-                    libc::COPYFILE_SECURITY,
-                )
-            } != 0
-        {
-            return Err(IO.into());
-        }
-        // COPYFILE_SECURITY also copies the old modification time.
-        out.set_modified(std::time::SystemTime::now())
-            .map_err(|_| IO)?;
-        out.sync_all().map_err(|_| IO)?;
-        check()?;
-        if let Some((path, version)) = guard
-            && stamp(&open(path)?.ok_or(CHANGED)?)? != *version
-        {
-            return Err(CHANGED.into());
-        }
-        if let Some(expected) = expected {
-            let old = source.ok_or(CHANGED)?;
-            if !matches_file(&dir, &key, old, expected)? {
-                return Err(CHANGED.into());
-            }
-            rename(&dir, &tmp, &key, libc::RENAME_SWAP).map_err(|_| IO)?;
-            keep = true;
-            finish_swap(&dir, &key, &tmp, old, expected, &out, data)?;
-        } else {
-            rename(&dir, &tmp, &key, libc::RENAME_EXCL).map_err(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => CHANGED,
-                _ => IO,
-            })?;
-            keep = true;
-        }
-        Ok(())
-    })();
-    if !keep {
-        unsafe { libc::unlinkat(fd, tmp.as_ptr(), 0) };
-    }
-    result
+    publish_all(
+        &[Change {
+            path: path.to_owned(),
+            data: data.to_owned(),
+            expected: expected.map(<[u8]>::to_vec),
+            source: source.map(File::try_clone).transpose().map_err(|_| IO)?,
+            guard: guard.map(|(p, s)| (p.to_owned(), s.clone())),
+        }],
+        check,
+    )
 }
 
 #[cfg(test)]
@@ -422,4 +533,33 @@ fn failed_rollback_reports_the_write_and_retains_a_later_edit() {
     assert!(err.contains(missing.to_str().unwrap()));
     assert_eq!(std::fs::read(path).unwrap(), b"later edit");
     assert_eq!(std::fs::read(previous).unwrap(), b"earlier edit");
+}
+
+#[cfg(test)]
+#[test]
+fn batch_conflict_restores_overwritten_and_new_files() {
+    let root = tempfile::tempdir().unwrap();
+    let saved = root.path().join("saved.md");
+    let new = root.path().join("new.md");
+    std::fs::write(&saved, b"original").unwrap();
+    let overwrite = || Change {
+        path: saved.clone(),
+        source: Some(File::open(&saved).unwrap()),
+        expected: Some(b"original".to_vec()),
+        data: b"replacement".to_vec(),
+        guard: None,
+    };
+    let create = Change {
+        path: new.clone(),
+        source: None,
+        expected: None,
+        data: b"new".to_vec(),
+        guard: None,
+    };
+    // Both writes see the original at preflight. The third write fails after two installs.
+    let err = publish_all(&[overwrite(), create, overwrite()], || Ok(())).unwrap_err();
+    assert_eq!(err, CHANGED);
+    assert_eq!(std::fs::read(saved).unwrap(), b"original");
+    assert!(!new.exists());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
