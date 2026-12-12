@@ -162,27 +162,38 @@ impl Stream {
     }
 }
 
+fn valid_token(s: &str) -> bool {
+    !s.is_empty() && !s.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
 fn token(v: &Value) -> Result<String, String> {
     v.as_str()
-        .filter(|s| !s.is_empty() && !s.contains(|c: char| c.is_control() || c.is_whitespace()))
+        .filter(|s| valid_token(s))
         .map(str::to_owned)
         .ok_or_else(|| FORMAT.into())
 }
 
+fn codex_result(s: &mut Stream, id: u64) -> Result<Value, String> {
+    let mut reply = s.response(|m| m["id"] == id && m.get("method").is_none())?;
+    if !reply["error"].is_null() {
+        return Err("Codex отклонил запрос каталога моделей.".into());
+    }
+    if !reply["result"].is_object() {
+        return Err(FORMAT.into());
+    }
+    Ok(reply["result"].take())
+}
+
 fn codex(s: &mut Stream) -> Result<Vec<Model>, String> {
     s.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"revmux-ui","version":env!("CARGO_PKG_VERSION")}}}))?;
-    let init = s.response(|m| m["id"] == 1)?;
-    if !init["result"].is_object() {
-        return Err(IO.into());
-    }
+    codex_result(s, 1)?;
     s.send(json!({"method":"initialized"}))?;
     let mut models = Vec::new();
     let mut params = json!({"limit":100});
     let mut id = 2u64;
     loop {
         s.send(json!({"id":id,"method":"model/list","params":params}))?;
-        let reply = s.response(|m| m["id"] == id)?;
-        let result = &reply["result"];
+        let result = codex_result(s, id)?;
         for row in result["data"].as_array().ok_or(FORMAT)? {
             if row["hidden"] == true {
                 continue;
@@ -240,11 +251,15 @@ fn claude(s: &mut Stream) -> Result<Vec<Model>, String> {
 fn agy(s: &mut Stream, child: &Child) -> Result<Vec<Model>, String> {
     let mut models: Vec<Model> = Vec::new();
     while let Some(line) = s.line()? {
-        let line = std::str::from_utf8(&line).map_err(|_| FORMAT)?.trim_end();
-        let Some((id, _)) = line.split_once('\t') else {
-            continue;
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| FORMAT)?
+            .trim_end_matches(['\r', '\n']);
+        let id = match line.split_once('\t') {
+            Some((id, _)) => id,
+            None if line.is_empty() || line.contains(char::is_whitespace) => continue,
+            None => line,
         };
-        if id.is_empty() || id.contains(char::is_whitespace) {
+        if !valid_token(id) {
             return Err(FORMAT.into());
         }
         let variant = id
@@ -311,11 +326,20 @@ mod tests {
 
     #[test]
     fn agy_groups_variants_and_preserves_standalone_models() {
-        let models = fixture("agy", r#"printf 'new-low\tNew (Low)\nother-id\tOther\nnew-high\tNew (High)\nnew-low\tDuplicate\nnew\tNew\n'"#).unwrap();
+        let models = fixture("agy", r#"printf 'new-low\tNew (Low)\nother-id\t\r\nnew-high\nstandalone\nnew-low\tDuplicate\nnew\tNew\n'"#).unwrap();
         assert_eq!(
             models,
-            [model("new", &["low", "high"]), model("other-id", &[])]
+            [
+                model("new", &["low", "high"]),
+                model("other-id", &[]),
+                model("standalone", &[])
+            ]
         );
+        assert_eq!(
+            fixture("agy", r#"printf 'bad\007id\tTitle\n'"#),
+            Err(FORMAT.into())
+        );
+        assert_eq!(fixture("agy", r#"printf '\t\n'"#), Err(FORMAT.into()));
         assert!(fixture("agy", r#"printf 'x\tX\n'; exit 1"#).is_err());
     }
 
@@ -323,15 +347,33 @@ mod tests {
     fn codex_waits_for_initialize_and_lists_visible_models_across_pages() {
         let models = fixture("codex", r#"
             read -r init && case "$init" in *'"method":"initialize"'*) ;; *) exit 1;; esac
+            echo '{"id":1,"method":"server/request"}'
             echo '{"id":1,"result":{}}'
             read -r ready && case "$ready" in *'"method":"initialized"'*) ;; *) exit 1;; esac
             read -r list && case "$list" in *'"method":"model/list"'*'"limit":100'*) ;; *) exit 1;; esac
             echo '{"method":"notification"}'
+            echo '{"id":2,"method":"server/request"}'
             echo '{"id":2,"result":{"data":[{"hidden":true},{"model":"new","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"future"}]}],"nextCursor":"more"}}'
             read -r page && case "$page" in *'"cursor":"more"'*) ;; *) exit 1;; esac
             echo '{"id":3,"result":{"data":[{"model":"other","supportedReasoningEfforts":[]}],"nextCursor":null}}'
         "#).unwrap();
         assert_eq!(models, [model("new", &["future"]), model("other", &[])]);
+    }
+
+    #[test]
+    fn codex_reports_rpc_error_without_leaking_its_message() {
+        let result = fixture(
+            "codex",
+            r#"
+            read -r init; echo '{"id":1,"result":{}}'
+            read -r ready; read -r list
+            echo '{"id":2,"error":{"code":-32600,"message":"private details"}}'
+        "#,
+        );
+        assert_eq!(
+            result,
+            Err("Codex отклонил запрос каталога моделей.".into())
+        );
     }
 
     #[test]
@@ -354,7 +396,7 @@ mod tests {
         cmd.current_dir(temp.path())
             .args(["-c", "sleep 30 & echo \"$$ $!\" > pids; wait"]);
         assert_eq!(
-            query("agy", cmd, Duration::from_millis(300)),
+            query("agy", cmd, Duration::from_secs(3)),
             Err(TIMEOUT.into())
         );
         let record = std::fs::read_to_string(record).unwrap();
