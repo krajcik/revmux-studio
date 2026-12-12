@@ -4,7 +4,7 @@ Thank you for helping improve Studio. The UI and its tooltips are in Russian. Is
 
 ## Local development
 
-1. Use a Mac with Apple silicon, Xcode Command Line Tools and a stable Rust toolchain. Install the `rustfmt` and `clippy` components if needed.
+1. Use a Mac with Apple silicon, Xcode Command Line Tools and Rust 1.91 or later. Install the `rustfmt` and `clippy` components if needed.
 2. Install [RevMux](https://github.com/umputun/revmux). Check that `revmux --version` works in your shell. Tests resolve the CLI through `PATH`.
 3. Build a debug app and work with an isolated configuration and archive.
 

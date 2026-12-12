@@ -68,7 +68,7 @@ All screenshots use synthetic reviews.
 
 ## Build from source
 
-Use macOS on Apple silicon, Xcode Command Line Tools, and stable Rust with Cargo. The CLI compatibility checks use RevMux **0.4.1** and **0.6.0**.
+Use macOS on Apple silicon, Xcode Command Line Tools, and Rust 1.91 or later with Cargo. The CLI compatibility checks use RevMux **0.4.1** and **0.6.0**.
 
 ```sh
 git clone https://github.com/krajcik/revmux-studio.git

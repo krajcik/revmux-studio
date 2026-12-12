@@ -100,7 +100,7 @@ RevMux 0.4.1 может записать нулевой расход даже п
 
 ## Сборка и проверка
 
-Нужны macOS на Apple Silicon, Xcode Command Line Tools, стабильная версия Rust с Cargo и RevMux в `PATH`. Проверки совместимости выполнены с CLI 0.4.1 и 0.6.0.
+Нужны macOS на Apple Silicon, Xcode Command Line Tools, Rust 1.91 или новее с Cargo и RevMux в `PATH`. Проверки совместимости выполнены с CLI 0.4.1 и 0.6.0.
 
 ```sh
 cargo fmt --check

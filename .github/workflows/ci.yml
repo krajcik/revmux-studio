@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - cli: '0.4.1'
-            rust: '1.88.0'
+            rust: '1.91.0'
             sha256: d7ddbfcea86149537d8317b6a9d21349664f8625c0a221635313f414c3a82bd5
           - cli: '0.6.0'
             rust: stable
