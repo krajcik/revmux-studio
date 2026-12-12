@@ -208,3 +208,140 @@ fn links_traversal_and_unbounded_records_are_rejected() {
     let out = log.read(d.path(), None).unwrap();
     assert!(out.contains("Недавнее сообщение") && out.len() < 200);
 }
+
+#[test]
+fn find_stage_survives_a_clipped_stage_marker() {
+    let d = tempdir().unwrap();
+    let ev = d.path().join("events.jsonl");
+    record(&ev, json!({"kind":"stage","stage":"find"}));
+    append(&ev, &vec![b' '; 600_000]);
+    append(&ev, b"\n");
+    record(
+        &ev,
+        json!({"kind":"agent_activity","agent":"bugs","text":"Finder message"}),
+    );
+    record(
+        &ev,
+        json!({"kind":"agent_activity","agent":"verify src","text":"Verifier message"}),
+    );
+    let view = Transcript::default().read(d.path(), Some("find")).unwrap();
+    assert!(view.contains("Finder message") && !view.contains("Verifier message"));
+}
+
+#[test]
+fn clipped_log_resumes_at_a_known_step_boundary() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("agents")).unwrap();
+    let p = d.path().join("agents/a.jsonl");
+    append(&p, &vec![b' '; 600_000]);
+    append(&p, b"\n");
+    record(
+        &p,
+        json!({"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","text_delta":"PRIVATE"}}),
+    );
+    record(
+        &p,
+        json!({"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Полная "}}),
+    );
+    record(
+        &p,
+        json!({"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"запись"}}),
+    );
+    let view = Transcript::default().read(d.path(), Some("a")).unwrap();
+    assert!(view.contains("Полная запись") && !view.contains("PRIVATE"));
+}
+
+#[test]
+fn group_event_keeps_other_groups_in_the_final_stage_result() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("stages")).unwrap();
+    fs::write(
+        d.path().join("stages/3-verified.json"),
+        br#"{"findings":[{"file":"README.md","title":"Root finding"}]}"#,
+    )
+    .unwrap();
+    record(
+        &d.path().join("events.jsonl"),
+        json!({"kind":"findings","agent":"verify src","findings":[{"title":"Source finding"}]}),
+    );
+    let view = Transcript::default()
+        .read(d.path(), Some("verify"))
+        .unwrap();
+    assert!(view.contains("Source finding") && view.contains("Root finding"));
+}
+
+#[test]
+fn configured_unicode_agent_name_selects_its_own_log() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("agents")).unwrap();
+    fs::write(
+        d.path().join("agents/проверка.log"),
+        br#"{"findings":[{"title":"Direct response"}]}"#,
+    )
+    .unwrap();
+    record(
+        &d.path().join("events.jsonl"),
+        json!({"kind":"agent_activity","agent":"проверка","text":"Обновление"}),
+    );
+    let mut log = Transcript::default();
+    assert!(log.read(d.path(), None).unwrap().contains("проверка"));
+    let view = log.read(d.path(), Some("проверка")).unwrap();
+    assert!(view.contains("Обновление") && view.contains("Direct response"));
+}
+
+#[test]
+fn redact_wrapped_credentials_before_rendering() {
+    let d = tempdir().unwrap();
+    record(
+        &d.path().join("events.jsonl"),
+        json!({"kind":"agent_activity","agent":"a","text":"Bearer\nDemoValue42"}),
+    );
+    assert!(
+        !Transcript::default()
+            .read(d.path(), None)
+            .unwrap()
+            .contains("DemoValue42")
+    );
+}
+
+#[test]
+fn structured_jsonl_reply_can_report_zero_findings() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("agents")).unwrap();
+    record(
+        &d.path().join("agents/a.jsonl"),
+        json!({"event":"result","result":{"response":"{\"findings\":[]}"}}),
+    );
+    assert!(
+        Transcript::default()
+            .read(d.path(), Some("a"))
+            .unwrap()
+            .contains("Замечаний нет")
+    );
+}
+
+#[test]
+fn active_responding_step_updates_between_events() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("agents")).unwrap();
+    let p = d.path().join("agents/a.jsonl");
+    let mut log = Transcript::default();
+    record(
+        &p,
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"ACTIVE","text_delta":"Читаю файл. "}}),
+    );
+    assert!(
+        log.read(d.path(), Some("a"))
+            .unwrap()
+            .contains("Читаю файл.")
+    );
+    record(
+        &p,
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"Проверяю тип."}}),
+    );
+    assert!(
+        log.read(d.path(), Some("a"))
+            .unwrap()
+            .contains("Читаю файл. Проверяю тип.")
+    );
+}

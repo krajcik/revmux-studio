@@ -67,11 +67,11 @@ fn local(dir: &File, path: &str) -> io::Result<Option<File>> {
 
 fn ident(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 128
+        && s.len() <= 255
+        && s.trim() == s
         && !s.starts_with('.')
-        && !s.contains("..")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" +._-".contains(&b))
+        && !s.contains(['/', '\\'])
+        && !s.chars().any(char::is_control)
 }
 fn participant(s: &str) -> bool {
     ident(s)
@@ -83,7 +83,8 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 fn public(s: &str) -> String {
-    let lower = s.to_ascii_lowercase();
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_ascii_lowercase();
     if s.chars()
         .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
         || [
@@ -143,12 +144,7 @@ fn public(s: &str) -> String {
     {
         return HIDDEN.into();
     }
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(2400)
-        .collect()
+    normalized.chars().take(2400).collect()
 }
 
 fn progress(s: &str) -> String {
@@ -163,6 +159,9 @@ fn progress(s: &str) -> String {
     if matches!(command, "read_file" | "view_file") {
         let target = words.next().unwrap_or("");
         if let Some(name) = Path::new(target).file_name().and_then(|s| s.to_str())
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-".contains(c))
             && ident(name)
             && public(name) != HIDDEN
         {
@@ -225,6 +224,9 @@ fn findings(v: &Value, group: Option<&str>) -> String {
             }
         }
     }
+    if lines.is_empty() && v["findings"].as_array().is_some_and(Vec::is_empty) {
+        return "Замечаний нет".into();
+    }
     lines.join("\n")
 }
 
@@ -242,7 +244,7 @@ fn stamp_at(v: &Value) -> &str {
     }
 }
 
-fn events(rows: &[u8], agent: Option<&str>) -> (String, bool) {
+fn events(rows: &[u8], agent: Option<&str>, clipped: bool) -> (String, bool) {
     let mut out = String::new();
     let mut results = false;
     let mut stage = String::new();
@@ -258,10 +260,15 @@ fn events(rows: &[u8], agent: Option<&str>) -> (String, bool) {
         if !who.is_empty() && !participant(who) {
             continue;
         }
+        // Before the first retained stage marker, finder events still identify their own role.
+        let finder = stage == "find"
+            || (clipped
+                && stage.is_empty()
+                && !who.is_empty()
+                && !matches!(who, "synthesis" | "verify")
+                && !who.starts_with("verify "));
         if agent.is_some_and(|a| {
-            who != a
-                && !(a == "verify" && who.starts_with("verify "))
-                && !(a == "find" && stage == "find")
+            who != a && !(a == "verify" && who.starts_with("verify ")) && !(a == "find" && finder)
         }) {
             continue;
         }
@@ -285,7 +292,7 @@ fn events(rows: &[u8], agent: Option<&str>) -> (String, bool) {
             "agent_degraded" | "degraded" | "agent_retried" | "retry" => failure(text).into(),
             "findings" => {
                 let details = findings(&v, None);
-                results |= !details.is_empty();
+                results |= agent == Some(who) && !details.is_empty();
                 details
             }
             _ => public(text),
@@ -318,14 +325,10 @@ fn reply(s: &str) -> String {
 fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
     if whole
         && let Ok(v) = serde_json::from_slice::<Value>(rows)
+        && v.as_object().is_some_and(|object| object.len() == 1)
         && v["findings"].is_array()
     {
-        let result = findings(&v, None);
-        return if result.is_empty() {
-            "Замечаний нет".into()
-        } else {
-            result
-        };
+        return findings(&v, None);
     }
     let mut out = Vec::new();
     let mut step = None;
@@ -334,7 +337,12 @@ fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
     let mut deltas = String::new();
     for v in records(rows) {
         let update = &v["step_update"];
-        if field(&v, "event") == "step_update" && field(update, "step_type") == "agent_response" {
+        if field(&v, "event") == "step_update" {
+            if field(update, "step_type") != "agent_response" {
+                first_step_clipped = false;
+                deltas.clear();
+                continue;
+            }
             let index = update["step_index"].as_u64();
             if step != index {
                 if step.is_some() {
@@ -374,6 +382,10 @@ fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
             }
             _ => {}
         }
+    }
+    // Complete JSONL records can report an active answer. Withhold its unfinished word.
+    if !first_step_clipped && let Some(end) = deltas.rfind(char::is_whitespace) {
+        out.push(reply(&deltas[..end]));
     }
     out.retain(|s| !s.is_empty());
     out.join("\n")
@@ -427,7 +439,8 @@ impl Transcript {
             if stage && (has_results || size > WINDOW) {
                 continue;
             }
-            let start = size.saturating_sub(WINDOW);
+            // Read one look-behind byte so an exact record boundary is preserved.
+            let start = size.saturating_sub(WINDOW + 1);
             file.seek(SeekFrom::Start(start)).map_err(|_| IO)?;
             let mut bytes = Vec::new();
             file.take(size - start)
@@ -439,7 +452,7 @@ impl Transcript {
                 bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default()
             };
             if path == "events.jsonl" {
-                (out, has_results) = events(rows, agent);
+                (out, has_results) = events(rows, agent, start != 0);
                 if start != 0 {
                     out.insert_str(0, "…\n");
                 }
