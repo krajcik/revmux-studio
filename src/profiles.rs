@@ -180,6 +180,12 @@ fn effective(j: &J, y: &Y, source: &str) -> Res<Profile> {
     })
 }
 
+fn temp_dir() -> Res<tempfile::TempDir> {
+    // Keep our own temporary paths usable when TMPDIR itself is a symlink.
+    let parent = std::env::temp_dir().canonicalize().map_err(|_| IO)?;
+    tempfile::tempdir_in(parent).map_err(|_| IO.into())
+}
+
 impl Target {
     fn roots(&self) -> Vec<PathBuf> {
         std::iter::once(self.config_dir.clone())
@@ -206,8 +212,8 @@ impl Target {
         serde_json::from_slice(&out.stdout).map_err(|_| FORMAT.into())
     }
     pub fn load(&self) -> Res<Catalog> {
-        let temp = tempfile::tempdir().map_err(|_| IO)?;
-        let neutral = temp.path().canonicalize().map_err(|_| IO)?;
+        let temp = temp_dir()?;
+        let neutral = temp.path().to_owned();
         let cwd = self.project.as_deref().unwrap_or(&neutral);
         let roots = self.roots();
         let configs = roots
@@ -463,14 +469,14 @@ impl Catalog {
         chosen: Option<&str>,
         default_config: Option<&[u8]>,
     ) -> Res<J> {
-        let tmp = tempfile::tempdir().map_err(|_| IO)?;
+        let tmp = temp_dir()?;
         let cwd = tmp.path().join("project");
         fs::create_dir(&cwd).map_err(|_| IO)?;
         let user = tmp.path().join("user");
         let project = cwd.join(".revmux");
         let roots = self.target.roots();
         let layers = [&user, &project];
-        for (i, root) in roots.iter().enumerate() {
+        for (i, layer) in layers.iter().take(roots.len()).enumerate() {
             let config = if i + 1 == roots.len() {
                 default_config.or(self.configs[i].as_deref())
             } else {
@@ -483,19 +489,22 @@ impl Catalog {
                 .filter(|l| config_profile(l))
                 .collect::<Vec<_>>()
                 .join("\n");
-            put(layers[i], Path::new("config"), profiles.as_bytes())?;
-            for rel in self
-                .lenses
-                .iter()
-                .map(|s| format!("lenses/{s}.md"))
-                .chain(["prompts/verify.md".into(), "prompts/synthesis.md".into()])
-            {
+            put(layer, Path::new("config"), profiles.as_bytes())?;
+        }
+        for rel in self
+            .lenses
+            .iter()
+            .map(|s| format!("lenses/{s}.md"))
+            .chain(["prompts/verify.md".into(), "prompts/synthesis.md".into()])
+        {
+            for (i, root) in roots.iter().enumerate().rev() {
                 if let Some(f) = storage::prompt(&root.join(&rel))? {
                     let mut r = BufReader::new(f);
                     let first = r.fill_buf().map_err(|_| IO)?;
                     let starts = first.starts_with(b"---\n") || first.starts_with(b"---\r\n");
                     let b = if starts { header(&mut r)? } else { vec![] };
                     put(layers[i], Path::new(&rel), &b)?;
+                    break;
                 }
             }
         }
@@ -596,6 +605,7 @@ impl Catalog {
             &data,
             (d.path == dest).then_some(raw.as_slice()),
             Some(&f),
+            Some((&d.path, &d.version)),
         )
     }
     pub fn set_default(&self, name: &str) -> Res<()> {
@@ -610,6 +620,6 @@ impl Catalog {
         let document = self.documents.get(name).ok_or(CHANGED)?;
         self.check(profile, &document.header, Some(&new))?;
         self.unchanged()?;
-        storage::publish(&dest, &new, expected, open(&dest)?.as_ref())
+        storage::publish(&dest, &new, expected, open(&dest)?.as_ref(), None)
     }
 }

@@ -48,9 +48,31 @@ pub(super) fn resolve(
 }
 
 // CLI diagnostics can contain absolute paths and arbitrary text from the document.
+const VARIABLES: &str =
+    "Допустимые подстановки: {{SCOPE}}, {{GOAL}}, {{PROFILE}}, {{CONTEXT}}, {{WORKDIR}}.";
+
 pub(super) fn cli_error(stderr: &[u8]) -> &'static str {
     let message = String::from_utf8_lossy(stderr);
-    for (needle, diagnostic) in [
+    // Go quotes user-supplied operands. A value can itself contain a diagnostics label.
+    let mut quoted = false;
+    let mut escaped = false;
+    let detail: String = message
+        .chars()
+        .filter(|&c| {
+            if escaped {
+                escaped = false;
+            } else if quoted && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = !quoted;
+            } else {
+                return !quoted;
+            }
+            false
+        })
+        .collect();
+    let diagnostics = [
+        ("unknown variable", VARIABLES),
         (
             "unknown executor",
             "Поле model содержит неизвестного исполнителя.",
@@ -84,12 +106,16 @@ pub(super) fn cli_error(stderr: &[u8]) -> &'static str {
             "parse front matter",
             "RevMux отклонил формат полей заголовка YAML.",
         ),
-    ] {
-        if message.contains(needle) {
-            return diagnostic;
-        }
-    }
-    "RevMux отклонил настройки."
+    ];
+    detail
+        .rsplit(": ")
+        .find_map(|part| {
+            diagnostics
+                .iter()
+                .find(|(label, _)| part.trim().starts_with(label) || part.trim().ends_with(label))
+                .map(|(_, text)| *text)
+        })
+        .unwrap_or("RevMux отклонил настройки.")
 }
 
 fn keys(value: &Y, allowed: &[&str], section: &str) -> Res<()> {
@@ -155,18 +181,9 @@ fn validate_body(body: &str) -> Res<()> {
     if body.trim().is_empty() {
         return Err("Введите текст инструкции.".into());
     }
-    let mut rest = body;
-    while let Some((_, tail)) = rest.split_once("{{") {
-        let (variable, next) = tail
-            .split_once("}}")
-            .ok_or("Закройте подстановку скобками }}.")?;
-        if !matches!(
-            variable,
-            "SCOPE" | "GOAL" | "PROFILE" | "CONTEXT" | "WORKDIR"
-        ) {
-            return Err("Допустимые подстановки: {{SCOPE}}, {{GOAL}}, {{PROFILE}}, {{CONTEXT}}, {{WORKDIR}}.".into());
-        }
-        rest = next;
+    // RevMux checks token syntax and vocabulary. These two tokens only resolve in later stages.
+    if body.contains("{{FINDINGS}}") || body.contains("{{SOURCES}}") {
+        return Err(VARIABLES.into());
     }
     Ok(())
 }
@@ -256,6 +273,7 @@ impl Catalog {
             text.as_bytes(),
             (path == dest).then_some(old.as_slice()),
             Some(&file),
+            Some((&path, &original.version)),
         )
     }
 }

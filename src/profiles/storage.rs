@@ -200,18 +200,49 @@ fn finish_swap(
     Err(CHANGED.into())
 }
 
+fn lock(dir: &File) -> Res<()> {
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(IO.into())
+    }
+}
+
+fn lock_parents(dest: &File, source: Option<&File>) -> Res<()> {
+    let Some(source) = source else {
+        return lock(dest);
+    };
+    let id = |f: &File| f.metadata().map(|m| (m.dev(), m.ino())).map_err(|_| IO);
+    match id(source)?.cmp(&id(dest)?) {
+        std::cmp::Ordering::Less => {
+            lock(source)?;
+            lock(dest)
+        }
+        std::cmp::Ordering::Greater => {
+            lock(dest)?;
+            lock(source)
+        }
+        std::cmp::Ordering::Equal => lock(dest),
+    }
+}
+
 pub(super) fn publish(
     path: &Path,
     data: &[u8],
     expected: Option<&[u8]>,
     source: Option<&File>,
+    guard: Option<(&Path, &Stamp)>,
 ) -> Res<()> {
     let parent = path.parent().ok_or(IO)?;
     let dir = directory(parent, true)?.ok_or(IO)?;
     let fd = dir.as_raw_fd();
-    if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-        return Err(IO.into());
-    }
+    let source_parent = match guard {
+        Some((path, _)) if path.parent() != Some(parent) => {
+            Some(directory(path.parent().ok_or(IO)?, false)?.ok_or(CHANGED)?)
+        }
+        _ => None,
+    };
+    lock_parents(&dir, source_parent.as_ref())?;
     let key = name(path.file_name().ok_or(IO)?)?;
     let (tmp, mut out) = fresh(&dir)?;
     let mut keep = false;
@@ -233,6 +264,11 @@ pub(super) fn publish(
         out.set_modified(std::time::SystemTime::now())
             .map_err(|_| IO)?;
         out.sync_all().map_err(|_| IO)?;
+        if let Some((path, version)) = guard
+            && stamp(&open(path)?.ok_or(CHANGED)?)? != *version
+        {
+            return Err(CHANGED.into());
+        }
         if let Some(expected) = expected {
             let old = source.ok_or(CHANGED)?;
             if !matches_file(&dir, &key, old, expected)? {
@@ -281,8 +317,42 @@ fn creation_distinguishes_conflict_from_io_failure() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config");
     std::fs::write(&path, b"original").unwrap();
-    assert_eq!(publish(&path, b"new", None, None).unwrap_err(), CHANGED);
+    assert_eq!(
+        publish(&path, b"new", None, None, None).unwrap_err(),
+        CHANGED
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     let too_long = temp.path().join("x".repeat(1024));
-    assert_eq!(publish(&too_long, b"new", None, None).unwrap_err(), IO);
+    assert_eq!(
+        publish(&too_long, b"new", None, None, None).unwrap_err(),
+        IO
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn inherited_source_changed_while_destination_locked() {
+    use std::thread;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let user = tmp.path().join("user");
+    let project = tmp.path().join("project");
+    std::fs::create_dir(&user).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let src = user.join("lens.md");
+    let dest = project.join("lens.md");
+    std::fs::write(&src, b"old").unwrap();
+    let f = File::open(&src).unwrap();
+    let version = stamp(&f).unwrap();
+    let dir = File::open(project).unwrap();
+    lock(&dir).unwrap();
+    thread::scope(|scope| {
+        let writer =
+            scope.spawn(|| publish(&dest, b"candidate", None, Some(&f), Some((&src, &version))));
+        std::fs::write(&src, b"external").unwrap();
+        drop(dir);
+        assert_eq!(writer.join().unwrap().unwrap_err(), CHANGED);
+    });
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read(src).unwrap(), b"external");
 }

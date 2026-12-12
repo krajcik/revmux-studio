@@ -84,8 +84,6 @@ fn invalid_input_is_specific_and_does_not_disclose_the_body() {
         (&lens, "secret {{UNKNOWN}}", "WORKDIR"),
         (&lens, "secret {{SOURCES}}", "WORKDIR"),
         (&lens, "secret {{FINDINGS}}", "WORKDIR"),
-        (&lens, "secret {{ SCOPE }}", "WORKDIR"),
-        (&lens, "secret {{SCOPE", "Закройте"),
         (&profile, "body only secret", "YAML"),
         (
             &profile,
@@ -188,5 +186,87 @@ fn validate_uses_real_stage_and_lens_overrides_without_reading_body_on_load() {
         c.prompt(Kind::Profile, "custom")
             .unwrap_err()
             .contains("UTF-8")
+    );
+}
+
+#[test]
+fn literal_braces_and_shadowed_global_documents_follow_cli() {
+    let (tmp, user) = setup();
+    let project = tmp.path().canonicalize().unwrap().join("project");
+    let project_lenses = project.join(".revmux/lenses");
+    fs::create_dir_all(&project_lenses).unwrap();
+    fs::create_dir(user.config_dir.join("lenses")).unwrap();
+    let broken = "---\ndescription: unfinished header";
+    fs::write(user.config_dir.join("lenses/bugs.md"), broken).unwrap();
+    fs::write(project_lenses.join("bugs.md"), "current").unwrap();
+    let target = Target {
+        project: Some(project),
+        ..user
+    };
+    let c = target.load().unwrap();
+    let prompt = c.prompt(Kind::Lens, "bugs").unwrap();
+    let text = "Go: [][2]int{{1, 2}, {3, 4}}. Literal {{ SCOPE }}, {{, and token {{SCOPE}}.";
+    c.save_prompt(&prompt, "bugs", text).unwrap();
+    assert_eq!(
+        fs::read_to_string(project_lenses.join("bugs.md")).unwrap(),
+        text
+    );
+    assert_eq!(
+        fs::read_to_string(target.config_dir.join("lenses/bugs.md")).unwrap(),
+        broken
+    );
+}
+
+#[test]
+fn diagnostics_ignore_labels_inside_quoted_values() {
+    let (_tmp, user) = setup();
+    let c = user.load().unwrap();
+    let original = c.prompt(Kind::Profile, "focused").unwrap();
+    let candidate = PROFILE.replace(
+        "name: review",
+        r#"name: review, color: 'unknown executor: bad "value": unknown effort'"#,
+    );
+    let error = c
+        .validate_prompt(&original, "draft", &candidate)
+        .unwrap_err();
+    assert!(error.contains("color"), "{error}");
+    assert!(!error.contains("value"));
+}
+
+#[test]
+fn tempdir_alias_allows_builtin_open_validate_and_save() {
+    const FIXTURE: &str = "REVMUX_MAC_PROMPT_TEMP_TEST";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let target = Target {
+            cli: "/opt/homebrew/bin/revmux".into(),
+            config_dir: root.into(),
+            project: None,
+        };
+        let c = target.load().unwrap();
+        let lens = c.prompt(Kind::Lens, "bugs").unwrap();
+        c.save_prompt(&lens, "bugs", LENS).unwrap();
+        let c = target.load().unwrap();
+        let profile = c.prompt(Kind::Profile, "focused").unwrap();
+        c.save_prompt(&profile, "copy", PROFILE).unwrap();
+        let local = c.prompt(Kind::Lens, "bugs").unwrap();
+        c.validate_prompt(&local, "bugs", &local.text).unwrap();
+        return;
+    }
+    let (tmp, target) = setup();
+    let real = tmp.path().join("real");
+    let alias = tmp.path().join("alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tempdir_alias_allows_builtin_open_validate_and_save"
+            ])
+            .env("TMPDIR", alias)
+            .env(FIXTURE, target.config_dir)
+            .status()
+            .unwrap()
+            .success()
     );
 }
