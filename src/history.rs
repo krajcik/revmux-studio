@@ -75,12 +75,12 @@ fn store(file: &Path, data: &HashMap<PathBuf, Run>) -> io::Result<()> {
     Ok(())
 }
 
-fn same_run(a: &Run, b: &Run) -> bool {
-    a.dir == b.dir && a.metrics.started_ms.is_some() && a.metrics.started_ms == b.metrics.started_ms
-}
-
 fn merge_usage(run: &mut Run, source: &Run) {
-    if !same_run(run, source) {
+    if run.dir != source.dir
+        || run.metrics.started_ms.is_none()
+        || run.metrics.started_ms != source.metrics.started_ms
+        || run.metrics.finished != source.metrics.finished
+    {
         return;
     }
     for step in &mut run.metrics.steps {
@@ -118,10 +118,7 @@ impl History {
         match summaries(&file) {
             Ok(stored) => {
                 for r in stored {
-                    if !r.metrics.finished
-                        || !matches!(r.state, State::Complete | State::Degraded)
-                        || !r.dir.is_absolute()
-                    {
+                    if !r.has_result() || !r.dir.is_absolute() {
                         continue;
                     }
                     h.remember_root(&r.dir);
@@ -178,10 +175,7 @@ impl History {
             if let Some(update) = counts.get(&r.dir) {
                 merge_usage(r, update);
             }
-            if self.file.is_none()
-                || !r.metrics.finished
-                || !matches!(r.state, State::Complete | State::Degraded)
-            {
+            if self.file.is_none() || !r.has_result() {
                 continue;
             }
             if self.saved.get(&r.dir).is_some_and(|s| {
@@ -441,6 +435,13 @@ mod tests {
         merge_usage(&mut r, &other);
         assert!(r.metrics.steps[0].usage.is_empty());
         other.metrics.started_ms = r.metrics.started_ms;
+        r.metrics.finished = true;
+        merge_usage(&mut r, &other);
+        assert!(
+            r.metrics.steps[0].usage.is_empty(),
+            "must not store an active sample as the final counter"
+        );
+        other.metrics.finished = true;
         merge_usage(&mut r, &other);
         assert_eq!(r.metrics.steps[0].usage.len(), 1);
     }

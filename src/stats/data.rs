@@ -148,7 +148,7 @@ impl Stats {
             }
             result.total += 1;
             result.active += usize::from(r.state == State::Running);
-            if !r.metrics.finished {
+            if !r.has_result() {
                 continue;
             }
             result.finished += 1;
@@ -305,6 +305,23 @@ mod tests {
         assert_eq!(date_label(0, true), "01.01.1970");
         assert!(trend(&[], Some((0, 3650)), |_| String::new()).len() <= 31);
     }
+    #[test]
+    fn missing_counters_and_canceled_or_unknown_rounds_do_not_fake_coverage() {
+        let mut rows = [
+            run("/a/t/1", 0),
+            run("/a/t/2", 1),
+            run("/a/t/3", 2),
+            run("/a/t/4", 3),
+        ];
+        rows[0].metrics.tokens = Some(200);
+        rows[2].state = State::Canceled;
+        rows[3].state = State::Unknown;
+        let s = Stats::collect(&rows, &rounds(&rows), None, None, 1);
+        assert_eq!((s.finished, s.tokens_known, s.series.len()), (2, 1, 1));
+        assert!(s.bill.incomplete);
+        assert_eq!(s.bill.tokens, 200);
+    }
+
     #[test]
     fn round_numbers_use_task_paths_not_names_or_worker_retries() {
         let mut rows = [

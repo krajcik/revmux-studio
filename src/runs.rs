@@ -460,7 +460,7 @@ impl Runs {
             .unwrap_or_default();
         let path = hint(
             &doc,
-            rect(31., 52., width - 249., 21.),
+            rect(31., 55., width - 249., 21.),
             &format!(
                 "{}   ·   {}   ·   {}{}",
                 project(run),
@@ -476,7 +476,7 @@ impl Runs {
         path.setToolTip(Some(&NSString::from_str(&run.dir.to_string_lossy())));
         let badge = d.button(
             &doc,
-            rect(width - 205., 45., 178., 29.),
+            rect(width - 205., 53., 178., 25.),
             &format!("{}  ›", round_label(round)),
             Action::TaskSummary,
         );
@@ -874,6 +874,19 @@ fn measure_rows(run: &Run) -> Vec<Row<'_>> {
         for a in waiting {
             rows.push(member_row(&a.name, Some(a), None));
         }
+    }
+    let unassigned = run.metrics.bill().unattributed;
+    if unassigned > 0 {
+        let mut bill = Bill::default();
+        bill.tokens = unassigned;
+        rows.push(Row {
+            name: "Без разбивки",
+            caption: "RevMux не указал этап".into(),
+            step: None,
+            bill,
+            header: true,
+            failed: false,
+        });
     }
     rows
 }

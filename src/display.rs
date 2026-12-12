@@ -85,6 +85,9 @@ pub fn detail(b: &Bill) -> String {
         return "Счётчиков токенов нет. Стоимость неизвестна.".into();
     }
     let mut lines = vec![format!("Учтено токенов · {}", b.tokens)];
+    if b.unattributed > 0 {
+        lines.push(format!("Без разбивки по этапам · {}", b.unattributed));
+    }
     if b.input != 0 || b.output != 0 {
         lines.push(format!(
             "Ввод · {}   Кеш · {}   Вывод · {}",

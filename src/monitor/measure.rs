@@ -162,6 +162,8 @@ impl Events {
         for report in reports.iter().chain(settled_manifest) {
             if let Some(tokens) = report.tokens {
                 metrics.tokens = (tokens > 0).then_some(tokens);
+                metrics.lacks_stage_counters =
+                    !report.stages.is_empty() && report.stages.iter().all(|s| s.tokens.is_none());
             }
             for data in &report.stages {
                 data.apply(step(&mut metrics.stages, &data.name, &data.name));

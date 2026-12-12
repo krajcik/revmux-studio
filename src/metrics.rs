@@ -7,6 +7,8 @@ pub struct Metrics {
     pub started_ms: Option<i64>,
     pub duration_ms: Option<u64>,
     pub tokens: Option<u64>,
+    #[serde(default)]
+    pub lacks_stage_counters: bool,
     pub finished: bool,
     pub stages: Vec<Step>,
     pub steps: Vec<Step>,

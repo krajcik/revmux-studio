@@ -74,6 +74,12 @@ fn discovers_concurrent_external_rounds_and_retains_results() {
                     && r.state == State::Running
                     && r.profile == "codex-only"
                     && !r.agents.is_empty()
+                    && !r.metrics.finished
+                    && r.metrics.started_ms.is_some()
+                    && r.metrics.duration_ms.is_none()
+                    && r.metrics.steps.iter().any(|s| {
+                        s.stage == "find" && s.started_ms.is_some() && s.duration_ms.is_none()
+                    })
             })
             .map(|r| r.dir.clone())
             .collect();
@@ -91,5 +97,14 @@ fn discovers_concurrent_external_rounds_and_retains_results() {
         let r = snapshot.runs.iter().find(|r| r.dir == dir).unwrap();
         assert_eq!((r.state, r.findings), (State::Complete, Some(0)));
         assert!(!r.updated.is_empty());
+        assert!(r.metrics.finished);
+        let duration = r.metrics.duration_ms.unwrap();
+        assert!(duration >= 1900);
+        let find = r.metrics.stages.iter().find(|s| s.stage == "find").unwrap();
+        assert!(find.duration_ms.unwrap() <= duration);
+        assert_eq!(r.metrics.steps.len(), 4);
+        assert!(r.metrics.steps.iter().all(|s| s.duration_ms.is_some()));
+        assert!(r.metrics.bill().point_cost().is_none());
+        assert!(r.metrics.bill().incomplete);
     }
 }

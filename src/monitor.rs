@@ -30,6 +30,12 @@ pub struct Run {
     pub findings: Option<usize>,
 }
 
+impl Run {
+    pub fn has_result(&self) -> bool {
+        self.metrics.finished && matches!(self.state, State::Complete | State::Degraded)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Running,

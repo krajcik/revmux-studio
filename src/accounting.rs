@@ -21,6 +21,7 @@ fn rates(model: &str) -> Option<[f64; 4]> {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Bill {
     pub tokens: u64,
+    pub unattributed: u64,
     pub input: u64,
     pub cached: u64,
     pub written: u64,
@@ -36,6 +37,7 @@ pub struct Bill {
 impl Bill {
     pub fn add(&mut self, other: Self) {
         self.tokens = self.tokens.saturating_add(other.tokens);
+        self.unattributed = self.unattributed.saturating_add(other.unattributed);
         self.input = self.input.saturating_add(other.input);
         self.cached = self.cached.saturating_add(other.cached);
         self.written = self.written.saturating_add(other.written);
@@ -102,8 +104,15 @@ impl Bill {
     // A total for a parent and the same counters on its children describe the same work.
     fn reconcile(mut self, model: &str, reported: Option<u64>) -> Self {
         if let Some(n) = reported.filter(|n| *n > self.reported) {
-            if n > self.tokens {
-                self.add(Self::total(model, n - self.tokens));
+            let recovered = self.tokens.saturating_sub(self.reported);
+            // A smaller CLI subtotal cannot already contain the full recovered counter.
+            let covered = if self.reported != 0 && n < recovered {
+                self.reported
+            } else {
+                self.tokens
+            };
+            if n > covered {
+                self.add(Self::total(model, n - covered));
             }
             self.reported = n;
         }
@@ -133,17 +142,24 @@ impl Metrics {
         let stage = self.stages.iter().find(|s| s.stage == name);
         let mut b = Bill::default();
         let mut has_steps = false;
+        let mut retried = false;
         for s in self.steps.iter().filter(|s| s.stage == name) {
             has_steps = true;
+            retried |= s.retries > 0;
             b.add(s.bill());
         }
         if let Some(s) = stage {
             // The CLI may expose only one counter for all verification groups.
             if name != "find" && s.tokens.is_some_and(|n| n > 0) && b.tokens == 0 {
-                return Bill::total(&s.model, s.tokens.unwrap_or_default());
+                b = Bill::total(&s.model, s.tokens.unwrap_or_default());
+                b.incomplete = retried;
+                return b;
             }
             b = b.reconcile(&s.model, s.tokens);
-            if !has_steps && b.tokens == 0 && name != "verify" {
+            if !has_steps
+                && b.tokens == 0
+                && (name != "verify" || s.duration_ms.is_some_and(|d| d > 0))
+            {
                 b.incomplete = true;
             }
         }
@@ -160,7 +176,19 @@ impl Metrics {
                 b.add(s.bill());
             }
         }
-        b.reconcile("", self.tokens)
+        let known = b.tokens;
+        if let Some(total) = self.tokens {
+            // Older manifests report a run subtotal but no stage counters. It excludes
+            // Codex usage recovered locally. Only the explicit CLI rows overlap.
+            if self.lacks_stage_counters && total > b.reported {
+                b.add(Bill::total("", total - b.reported));
+            } else {
+                b = b.reconcile("", Some(total));
+            }
+        }
+        b.unattributed = b.tokens.saturating_sub(known);
+        b.incomplete |= b.tokens == 0;
+        b
     }
 }
 
@@ -240,6 +268,78 @@ mod tests {
         assert_eq!(m.bill().priced, 1_010_000);
         assert_eq!(m.bill().point_cost(), None);
         assert_eq!(Step::default().bill().point_cost(), None);
+    }
+
+    #[test]
+    fn unknown_or_retried_stages_are_not_accurate_samples() {
+        let mut m = Metrics::default();
+        assert!(m.bill().incomplete);
+        m.stages.push(Step {
+            stage: "synthesis".into(),
+            tokens: Some(200_000),
+            model: "gemini-4-neon".into(),
+            ..Step::default()
+        });
+        m.steps.push(Step {
+            stage: "synthesis".into(),
+            retries: 1,
+            ..Step::default()
+        });
+        assert_eq!(m.bill().tokens, 200_000);
+        assert!(m.stage_bill("synthesis").incomplete);
+        m.steps[0].retries = 0;
+        m.stages.push(Step {
+            stage: "verify".into(),
+            duration_ms: Some(30_000),
+            ..Step::default()
+        });
+        assert!(m.stage_bill("verify").incomplete);
+        m.stages[1].duration_ms = Some(0);
+        assert!(!m.bill().incomplete);
+    }
+
+    #[test]
+    fn mixed_cli_remainder_is_not_swallowed_by_larger_local_count() {
+        let mut m = Metrics {
+            tokens: Some(600_000),
+            steps: vec![
+                counter(),
+                Step {
+                    stage: "find".into(),
+                    tokens: Some(400_000),
+                    ..Step::default()
+                },
+            ],
+            ..Metrics::default()
+        };
+        assert_eq!(m.bill().tokens, 1_610_000);
+        assert_eq!(m.bill().unattributed, 200_000);
+        m.tokens = Some(1_410_000);
+        assert_eq!(m.bill().tokens, 1_410_000);
+        assert_eq!(m.bill().unattributed, 0);
+    }
+
+    #[test]
+    fn old_run_total_keeps_unassigned_tokens_in_addition_to_local_counters() {
+        let mut m = Metrics {
+            tokens: Some(494_121),
+            lacks_stage_counters: true,
+            steps: vec![
+                counter(),
+                Step {
+                    stage: "find".into(),
+                    tokens: Some(448_700),
+                    ..Step::default()
+                },
+            ],
+            ..Metrics::default()
+        };
+        let b = m.bill();
+        assert_eq!(b.tokens, 1_504_121);
+        assert_eq!(b.unattributed, 45_421);
+        assert!(b.point_cost().is_none());
+        m.tokens = Some(448_700);
+        assert_eq!(m.bill().unattributed, 0);
     }
 
     #[test]
