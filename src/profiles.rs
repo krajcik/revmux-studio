@@ -20,7 +20,7 @@ pub struct Catalog {
     target: Target,
     documents: BTreeMap<String, Document>,
     configs: Vec<Option<Vec<u8>>>,
-    _templates: std::sync::Arc<tempfile::TempDir>,
+    templates: std::sync::Arc<tempfile::TempDir>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
@@ -47,6 +47,8 @@ pub struct Agent {
     pub runner: Option<Runner>,
 }
 
+mod prompt;
+pub use prompt::{Kind, Prompt};
 mod storage;
 use serde_json::Value as J;
 use serde_yaml_ng::Value as Y;
@@ -199,7 +201,7 @@ impl Target {
             .output()
             .map_err(|_| "Не удалось запустить RevMux.")?;
         if !out.status.success() {
-            return Err("RevMux отклонил настройки.".into());
+            return Err(prompt::cli_error(&out.stderr).into());
         }
         serde_json::from_slice(&out.stdout).map_err(|_| FORMAT.into())
     }
@@ -228,37 +230,20 @@ impl Target {
         for j in items(&config["profiles"])? {
             let name = string(&j["name"])?;
             safe_name(&name)?;
-            let rel = format!("prompts/profiles/{name}.md");
-            for (i, root) in roots
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(i, r)| (i + 1, r))
-                .chain([(0, &built)])
-            {
-                let path = root.join(&rel);
-                let Some(f) = storage::prompt(&path)? else {
-                    continue;
-                };
-                let version = stamp(&f)?;
-                let mut reader = BufReader::new(f);
-                let h = yaml(&header(&mut reader)?)?;
-                let source = ["builtin", "user", "project"][i];
-                profiles.push(effective(j, &h, source)?);
-                documents.insert(
-                    name.clone(),
-                    Document {
-                        header: h,
-                        path,
-                        version,
-                        builtin: i == 0,
-                    },
-                );
-                break;
-            }
-            if !documents.contains_key(&name) {
-                return Err(CHANGED.into());
-            }
+            let (path, source, f) =
+                prompt::resolve(&roots, &built, &Kind::Profile.relative(&name))?;
+            let version = stamp(&f)?;
+            let h = yaml(&header(&mut BufReader::new(f))?)?;
+            profiles.push(effective(j, &h, source)?);
+            documents.insert(
+                name,
+                Document {
+                    header: h,
+                    path,
+                    version,
+                    builtin: source == "builtin",
+                },
+            );
         }
         let lenses = items(&config["lenses"])?
             .iter()
@@ -302,7 +287,7 @@ impl Target {
             target: self.clone(),
             documents,
             configs,
-            _templates: std::sync::Arc::new(temp),
+            templates: std::sync::Arc::new(temp),
         })
     }
 }
@@ -460,7 +445,8 @@ impl Catalog {
     }
     fn unchanged(&self) -> Res<()> {
         let now = self.target.load()?;
-        if self.configs != now.configs
+        if self.lenses != now.lenses
+            || self.configs != now.configs
             || self.profiles != now.profiles
             || self.documents.iter().any(|(k, d)| {
                 !d.builtin && now.documents.get(k).is_none_or(|n| n.version != d.version)
@@ -471,7 +457,12 @@ impl Catalog {
         Ok(())
     }
     // Mirror only settings that affect profile resolution. Never traverse the task archive.
-    fn check(&self, candidate: &Profile, h: &Y, default_config: Option<&[u8]>) -> Res<()> {
+    fn staged_config(
+        &self,
+        document: Option<(&Path, &[u8])>,
+        chosen: Option<&str>,
+        default_config: Option<&[u8]>,
+    ) -> Res<J> {
         let tmp = tempfile::tempdir().map_err(|_| IO)?;
         let cwd = tmp.path().join("project");
         fs::create_dir(&cwd).map_err(|_| IO)?;
@@ -479,7 +470,6 @@ impl Catalog {
         let project = cwd.join(".revmux");
         let roots = self.target.roots();
         let layers = [&user, &project];
-        let chosen = candidate.name.as_str();
         for (i, root) in roots.iter().enumerate() {
             let config = if i + 1 == roots.len() {
                 default_config.or(self.configs[i].as_deref())
@@ -520,25 +510,38 @@ impl Catalog {
             }
         }
         let layer = layers[roots.len() - 1];
-        if default_config.is_none() {
-            let filename = format!("prompts/profiles/{}.md", candidate.name);
-            let staged = layer.join(&filename);
+        if let Some((filename, data)) = document {
+            let staged = layer.join(filename);
             if staged.exists() && storage::prompt(&staged)?.is_none() {
-                return Err("Имя профиля совпадает с другим именем на этом диске.".into());
+                return Err("Имя документа совпадает с другим именем на этом диске.".into());
             }
+            put(layer, filename, data)?;
+        }
+        if let Some(chosen) = chosen {
             put(
                 layer,
                 Path::new("config"),
                 &choose(&fs::read(layer.join("config")).map_err(|_| IO)?, chosen)?,
             )?;
-            put(layer, Path::new(&filename), &encode(h)?)?;
         }
         let target = Target {
             cli: self.target.cli.clone(),
             config_dir: user,
             project: Some(cwd.clone()),
         };
-        let c = target.config(&cwd, Some(&tmp.path().join("archive")))?;
+        target.config(&cwd, Some(&tmp.path().join("archive")))
+    }
+    fn check(&self, candidate: &Profile, h: &Y, default_config: Option<&[u8]>) -> Res<()> {
+        let chosen = candidate.name.as_str();
+        let filename = Kind::Profile.relative(chosen);
+        let data = encode(h)?;
+        let c = self.staged_config(
+            default_config
+                .is_none()
+                .then_some((filename.as_path(), data.as_slice())),
+            default_config.is_none().then_some(chosen),
+            default_config,
+        )?;
         let j = items(&c["profiles"])?
             .iter()
             .find(|v| v["name"] == candidate.name)
