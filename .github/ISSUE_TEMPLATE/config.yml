@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Private security report
+    url: https://github.com/krajcik/revmux-studio/security/advisories/new
+    about: Report a vulnerability without disclosing it in a public issue.
+  - name: RevMux CLI
+    url: https://github.com/umputun/revmux/issues
+    about: Check upstream issues for problems reproducible with the CLI alone.

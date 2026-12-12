@@ -13,7 +13,7 @@ fn setup() -> (tempfile::TempDir, Target) {
     (
         tmp,
         Target {
-            cli: "/opt/homebrew/bin/revmux".into(),
+            cli: "revmux".into(),
             config_dir,
             project: None,
         },
@@ -266,7 +266,7 @@ fn tempdir_alias_allows_builtin_open_validate_and_save() {
     const FIXTURE: &str = "REVMUX_MAC_PROMPT_TEMP_TEST";
     if let Some(root) = std::env::var_os(FIXTURE) {
         let target = Target {
-            cli: "/opt/homebrew/bin/revmux".into(),
+            cli: "revmux".into(),
             config_dir: root.into(),
             project: None,
         };
@@ -343,12 +343,12 @@ fn removed_lens_prevents_form_and_markdown_publication() {
             r#"#!/bin/sh
 root=${0%/*}
 if [ "$2" = "$root/user" ] && [ "$3" = config ] && [ -f "$root/armed" ]; then
-    /opt/homebrew/bin/revmux "$@" || exit $?
+    revmux "$@" || exit $?
     touch "$root/ready"
     while [ -f "$root/armed" ]; do sleep 0.02; done
     exit 0
 fi
-exec /opt/homebrew/bin/revmux "$@"
+exec revmux "$@"
 "#,
         )
         .unwrap();

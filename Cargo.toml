@@ -2,6 +2,11 @@
 name = "revmux-mac"
 version = "0.4.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Native macOS app for editing RevMux profiles and following CLI reviews"
+license = "MIT"
+repository = "https://github.com/krajcik/revmux-studio"
+readme = "README.md"
 publish = false
 
 [[bin]]

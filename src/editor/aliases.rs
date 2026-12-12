@@ -815,7 +815,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let target = Target {
             config_dir: tmp.path().canonicalize().unwrap(),
-            cli: "/opt/homebrew/bin/revmux".into(),
+            cli: "revmux".into(),
             project: None,
         };
         let dir = target.config_dir.join("prompts/profiles");

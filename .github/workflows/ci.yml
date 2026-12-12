@@ -1,0 +1,79 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: RevMux ${{ matrix.cli }} · Rust ${{ matrix.rust }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cli: '0.4.1'
+            rust: '1.88.0'
+            sha256: d7ddbfcea86149537d8317b6a9d21349664f8625c0a221635313f414c3a82bd5
+          - cli: '0.6.0'
+            rust: stable
+            sha256: eac17440ac1589951a6edcc393c045d3c1bf661f70df113083844d6abd32961d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        env:
+          TOOLCHAIN: ${{ matrix.rust }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc --version
+      - name: Check formatting and lints
+        if: matrix.rust == 'stable'
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Install the pinned RevMux CLI
+        env:
+          VERSION: ${{ matrix.cli }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/umputun/revmux/releases/download/v${VERSION}/revmux_${VERSION}_darwin_arm64.tar.gz" \
+            --output revmux.tar.gz
+          echo "$SHA256  revmux.tar.gz" | shasum -a 256 --check
+          mkdir revmux-bin
+          tar -xzf revmux.tar.gz -C revmux-bin revmux
+          ./revmux-bin/revmux --version
+          echo "$RUNNER_TEMP/revmux-bin" >> "$GITHUB_PATH"
+      - name: Test with isolated fixtures
+        run: |
+          cargo test --locked --all-targets -- --test-threads=2
+          cargo test --locked --test monitor_cli -- --ignored
+      - name: Build and verify the app
+        if: matrix.rust == 'stable'
+        run: ./scripts/package.sh
+      - name: Save the verified app
+        if: matrix.rust == 'stable' && github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: revmux-studio-macos-arm64
+          path: |
+            target/dist/*.zip
+            target/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

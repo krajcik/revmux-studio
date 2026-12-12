@@ -1,3 +1,15 @@
 .DS_Store
 /target/
 .grepai/
+.issues/
+.revmux/
+.env
+.env.*
+!.env.example
+*.xcuserstate
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+.revmux-mac-*.bak
+.studio-aliases.json

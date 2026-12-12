@@ -9,7 +9,7 @@ fn setup() -> (tempfile::TempDir, Target) {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().canonicalize().unwrap();
     let target = Target {
-        cli: PathBuf::from("/opt/homebrew/bin/revmux"),
+        cli: PathBuf::from("revmux"),
         config_dir: root.join("user"),
         project: Some(root.join("project")),
     };
@@ -230,7 +230,7 @@ fn global_load_ignores_process_project() {
     const FIXTURE: &str = "REVMUX_MAC_TEST_GLOBAL_USER";
     if let Some(dir) = std::env::var_os(FIXTURE) {
         let catalog = Target {
-            cli: "/opt/homebrew/bin/revmux".into(),
+            cli: "revmux".into(),
             config_dir: dir.into(),
             project: None,
         }
@@ -315,7 +315,7 @@ fn form_submits_the_exact_published_bytes_to_cli() {
 if [ "$3" = --tasks-dir ]; then
     cp "$2/prompts/profiles/copy.md" "${0%/*}/checked" || exit 1
 fi
-exec /opt/homebrew/bin/revmux "$@"
+exec revmux "$@"
 "#,
     )
     .unwrap();

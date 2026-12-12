@@ -13,6 +13,7 @@ app="target/$mode/RevMux Studio.app"
 icons=target/RevMux.iconset
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 cp assets/Info.plist "$app/Contents/"
+cp LICENSE THIRD_PARTY_NOTICES.txt "$app/Contents/Resources/"
 install -m 755 "target/$mode/revmux-ui" "$app/Contents/MacOS/revmux-ui"
 sips -s format png assets/RevMux.svg --out target/RevMux.png >/dev/null
 for n in 16 32 128 256 512; do

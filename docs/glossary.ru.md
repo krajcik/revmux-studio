@@ -1,4 +1,4 @@
-# RevMux Mac
+# RevMux Studio
 
 ## Термины
 

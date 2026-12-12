@@ -1,0 +1,36 @@
+name: Bug report
+description: Report unexpected behavior in RevMux Studio.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use synthetic data. Keep credentials, prompts, local paths, raw logs and review text private.
+        Report security problems [privately](https://github.com/krajcik/revmux-studio/security/advisories/new).
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: Include your Studio version, macOS version, Mac architecture and the output of revmux --version.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the starting screen and the smallest example that reproduces the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: For a display issue, include a sanitized screenshot if possible.
+    validations:
+      required: true

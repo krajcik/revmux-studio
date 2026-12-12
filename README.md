@@ -1,101 +1,84 @@
-# RevMux Studio
+<p align="center">
+  <img src="assets/RevMux.svg" width="92" height="92" alt="">
+</p>
+<h1 align="center">RevMux Studio</h1>
 
-Приложение для macOS на Rust и AppKit. Использует установленный RevMux CLI. Веб-сервер и отдельный фоновый сервис не нужны.
+<p align="center">
+  A native macOS companion for <a href="https://github.com/umputun/revmux">RevMux</a> code reviews.
+</p>
 
-## Работа
+<p align="center">
+  <a href="https://github.com/krajcik/revmux-studio/actions/workflows/ci.yml"><img src="https://github.com/krajcik/revmux-studio/actions/workflows/ci.yml/badge.svg?branch=main" alt="macOS CI"></a>
+  <a href="https://github.com/krajcik/revmux-studio/releases/latest"><img src="https://img.shields.io/github/v/release/krajcik/revmux-studio?label=macOS%20arm64" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
 
-- **Выбрать профиль.** На обзоре выберите имя в списке «Профиль CLI по умолчанию». Приложение изменит настройку `profile` для следующих запусков. Аргумент CLI `--profile` и настройки конкретного проекта имеют приоритет.
-- **Изменить модель.** Нажмите «Профили». Выберите профиль для правки, затем исполнителя, модель и усилие. Выбор профиля для правки не меняет профиль CLI по умолчанию. Стрелка обновления внизу перечитывает профили и списки моделей. Наведите указатель на модель, чтобы увидеть источник списка.
-- **Настроить роль.** Откройте участника. Измените назначение или набор линз. Кнопка «Из профиля» вернёт базовое назначение одной роли. В разделе «Дополнительно» доступны описание, синтез и проверка. Нажмите «Сохранить» или ⌘S. При возврате на обзор черновик остаётся в памяти.
-- **Проверить отдельный проект.** В редакторе выберите «Открыть проект…» и корневую папку проекта. Изменения сохраняются в его `.revmux`. Для возврата выберите «Личные профили».
-- **Следить за ревью.** Запускайте RevMux как обычно. Нажмите на активное ревью, чтобы увидеть этап, участников и события. Уже запущенные ревью сохраняют порядок при обновлениях. Новые появляются внизу списка активных. «История» показывает замеченные раунды. Для ранее завершённых запусков выберите «Открыть архив…» и папку задач, обычно `.revmux/tasks`. «Все запуски на Mac» снимает фильтр.
+<p align="center">
+  <a href="https://github.com/krajcik/revmux-studio/releases/latest"><strong>Download for Apple silicon</strong></a>
+  · <a href="docs/guide.ru.md">Руководство на русском</a>
+  · <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-## Одна модель для нескольких профилей
+Change a model across several review profiles, follow a run started in any terminal, and compare time, tokens and findings across rounds. Studio is written in Rust with AppKit. **The app interface is in Russian.**
 
-1. С обзора откройте «Алиасы» → «Новый алиас». Задайте имя, например «Основной». Выберите исполнителя, модель и усилие.
-2. Если нужно заменить одно назначение сразу в нескольких профилях, в списке «Привязать совпадения» выберите **прежнее** назначение. Например, сверху задайте Codex, а внизу выберите прежнюю модель Gemini. Studio покажет имена профилей. Учитываются только явно заданные совпадения по исполнителю, модели и усилию без другого алиаса. Область поиска зависит от выбранного личного каталога или проекта.
-3. Нажмите «Сохранить». Проверьте список и подтвердите изменения. Если пропустить поиск совпадений, Studio только создаст алиас.
-4. Для отдельных назначений откройте «Профили». Выберите `@Основной` у профиля, участника, синтеза или проверки. Сохраните профиль. Пункт «Вручную» снимает связь и оставляет текущие значения.
-5. Для следующего переключения откройте «Алиасы» → «@Основной». Измените назначение один раз. После подтверждения Studio обновит все связанные личные и проектные профили. Уже запущенные ревью продолжат работу с прежними настройками.
+![Review duration chart with mean and median, shown in dark mode with sample data](docs/images/statistics.png)
 
-Имена алиасов и связи хранятся в `~/.config/revmux/.studio-aliases.json` или в каталоге из `--config-dir`. В файлы профилей Studio записывает обычные значения RevMux. CLI читает их и при закрытой Studio. Копия профиля сохраняет связи. Если вручную заменить назначение в тексте профиля, Studio снимет эту связь. Удалить алиас можно после снятия всех связей.
+## Install
 
-## Линзы и тексты профилей
+1. Install [RevMux CLI](https://github.com/umputun/revmux) and configure the executors you use. If you already use RevMux, keep your existing setup.
 
-1. С обзора откройте «Линзы». Нажмите «Новая линза» и укажите имя и описание. Для существующей линзы нажмите «Изменить» или «Копия» в её строке.
-2. Чтобы изменить текст профиля, откройте «Профили» → «Текст профиля…». Для копии нажмите значок двух листов и задайте новое имя. Правки войдут в копию. Оригинал останется прежним.
-3. Измените инструкцию. Кнопка «Поля и переменные…» показывает допустимые поля YAML и подстановки путей. Выберите пункт для пояснения. Для существующего поля можно перейти к его разделу. Для нового поля можно вставить пример.
-4. Нажмите «Проверить». Приложение проверит документ на временной копии настроек. При сохранении оно повторит проверку. При ошибке проверки приложение не пишет файл. Если ошибка возникла после записи, приложение сообщит об этом. Перед повторной правкой перечитайте документ. Сохраните прежнюю версию из указанного временного файла, если её не удалось перенести в резервную копию.
-5. В строке линзы нажмите «Назначить…». Выберите профиль и назначение из профиля, алиас или «Выбрать модель вручную…». Если линза есть у нескольких участников, выберите одного. Для ручного назначения укажите исполнителя, модель и усилие в открытой строке. Нажмите «Сохранить» в профиле.
+   ```sh
+   brew install umputun/apps/revmux
+   revmux --version
+   ```
 
-В RevMux модель задаётся для участника. Если линзе в группе нужна своя модель, Studio предложит выделить её в отдельного участника. Это добавит запрос к модели. Чтобы добавить линзу существующему участнику без отдельного запроса, откройте его в «Профилях» и нажмите «Линзы…».
+2. Download the **arm64 ZIP** from [Releases](https://github.com/krajcik/revmux-studio/releases/latest). Save `SHA256SUMS` in the same directory and run `shasum -a 256 --check SHA256SUMS`. Extract the ZIP and move `RevMux Studio.app` to Applications.
+3. Open Studio and start a review with your usual RevMux command. The review appears under **Активные ревью**. Closing Studio leaves the CLI running.
 
-Личные документы находятся в `~/.config/revmux/prompts/profiles/<имя>.md` и `~/.config/revmux/lenses/<имя>.md`. При выборе проекта используются те же пути внутри `.revmux`. Профиль по умолчанию записывается в `config` в выбранной папке. Сохранение встроенной инструкции создаёт локальное переопределение.
+The app has a local ad hoc signature and is not notarized by Apple. If your Mac requires a notarized download, you can [build from source](#build-from-source). The CLI is installed separately. Studio checks `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` and the app's `PATH`.
 
-## Время, токены и цена ревью
+## What you can do
 
-1. В «Активных ревью» или «Истории» выберите строку. В ней указаны время раунда, токены, оценка цены API и номер раунда в задаче.
-2. В карточке сравните поиск, синтез и проверку. Под заголовком этапа видны отдельные участники. Наведите указатель на число токенов или сумму для подробностей. Если есть только общий счётчик проверки, Studio показывает его один раз у этапа.
-3. Нажмите «Сравнить раунды» справа под заголовком. В той же вкладке откроется сводка задачи с суммами и отдельными раундами. «К ревью» вернёт вас в исходную карточку. Первый запуск в папке задачи начинает отсчёт. Следующие запуски в этой папке считаются повторными раундами. Событие `agent_retried` означает повторную попытку одного исполнителя. RevMux не сообщает, менялся ли код между раундами.
+| In Studio | What happens |
+| --- | --- |
+| **Профили** · Profiles | Select the default CLI profile. Assign an executor, model and reasoning effort to a reviewer, synthesis or verification. |
+| **Алиасы** · Aliases | Link matching assignments to a name such as `@main`. Preview affected profiles before switching them together. |
+| **Линзы** · Lenses | Create, clone and edit Markdown instructions. Studio checks them with RevMux on a temporary copy before saving. |
+| **История** · History | Open a round, inspect each stage and filter the journal by participant. Compare all rounds of the same task. |
+| **Статистика** · Statistics | Choose an archive, task and date range. Compare mean and median duration, token usage, estimated API cost and lens outcomes. |
 
-Studio читает `events.jsonl`, снимки в `stages/`, `findings.json` и `manifest.json`. У запущенного шага работает таймер. После завершения длительность раунда и этапов берётся из манифеста. Для участников используется интервал от старта до события завершения. Параллельные интервалы могут перекрываться. Их сумма может быть больше времени этапа. Для прерванного ревью доступен только записанный интервал.
+<details>
+<summary>Profile editor and review details</summary>
 
-RevMux 0.4.1 может записать нулевой расход даже после успешной работы Codex. Studio дополнительно проверяет локальный `$CODEX_HOME/state_5.sqlite` (обычно `~/.codex/state_5.sqlite`) в режиме чтения. Нужна единственная запись `exec` с тем же полным текстом инструкции без крайних пробелов и временем старта в пределах первых десяти секунд шага. Из соответствующего файла в `sessions/` или `archived_sessions/` берётся последний накопительный счётчик. Если подробный журнал уже удалён, у завершённого шага можно получить общий счётчик `tokens_used`. При неоднозначной связи или повторе без отдельного времени попытки Studio пропускает сопоставление. Поиск выполняется локально, без отправки инструкций и запросов к API.
+![Profile editor showing inherited and custom model assignments](docs/images/profiles.png)
 
-**Цена API** — оценка в долларах по стандартным текстовым тарифам на 12.12.2026. Это не счёт за подписку. Обычный ввод, чтение из кеша, запись в кеш и вывод рассчитываются раздельно. Кеш уже входит во ввод, а рассуждения входят в вывод. Расчёт не учитывает длинный контекст, ускорение, скидки и дополнительные инструменты. Для записи используется тариф на 30 минут, если доступен. Для всех дат применяется одна таблица цен.
+![Round details showing stage duration, tokens and estimated API costs](docs/images/review.png)
 
-| Модель | Ввод за 1 млн | Чтение из кеша | Вывод за 1 млн |
-| --- | ---: | ---: | ---: |
-| [GPT-6.3 Astra](https://developers.openai.com/api/docs/pricing) и [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra) | $8 | $0,40 | $40 |
-| [GPT-6.2 Sol](https://developers.openai.com/api/docs/pricing) и [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol) | $2 | $0,10 | $10 |
-| [GPT-6.1 Terra](https://developers.openai.com/api/docs/pricing) | $1 | $0,05 | $5 |
-| [GPT-6 Luna](https://developers.openai.com/api/docs/pricing) | $0,10 | $0,01 | $0,50 |
-| [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol) | $5 | $0,50 | $30 |
-| [Gemini 4 Neon](https://aistudio.google.com/docs/pricing#gemini-4-neon) | $3 | $0,15 | $15 |
-| [GLM-5.3](https://docs.z.ai/guides/overview/pricing) | $1,40 | $0,26 | $4,40 |
-| [Claude Opus 5](https://platform.claude.com/docs/en/about-claude/pricing) | $5 | $0,50 | $25 |
-| [Claude Fable 5](https://platform.claude.com/docs/en/about-claude/pricing) | $10 | $1 | $50 |
+</details>
 
-Если известны только модель и сумма токенов, диапазон показывает крайние оценки от чтения из кеша до генерации вывода. Знак ≥ отмечает неполный расход. Прочерк означает, что счётчик или тариф недоступен. Общий счётчик этапа и счётчики тех же участников не складываются повторно.
+All screenshots use synthetic reviews.
 
-## Статистика
+## Data and limits
 
-1. На обзоре или в истории нажмите «Статистика». Выберите все архивы или один проект. В соседнем списке «Все задачи» можно выбрать одну задачу. Тогда появится вкладка «Раунды» для сравнения запусков. Значок папки добавляет каталог задач.
-2. Выберите всё время, последние 7, 30 или 90 дней либо «Даты…». Начальная и конечная даты входят в период. День определяется по местному времени начала ревью.
-3. В «Динамике» переключайте время, токены, цену API и замечания. График сравнивает среднее и медиану за интервалы. Наведение показывает даты и число наблюдений. Пустые дни пропускаются. Нулевое число замечаний учитывается. В среднее и медиану попадают только завершённые ревью с полными данными выбранного показателя. Для цены нужна единая оценка.
-4. В «Этапах» сравните суммарное время, доли, среднее, медиану, токены и стоимость. В «Линзах» сравните число запусков, исходных находок и итоговых вердиктов. Доля равна числу подтверждённых и уточнённых замечаний среди проверенных, включая отклонённые, несущественные и существовавшие до правок. Непроверенные исключены. Наведите указатель на линзу для разбивки. Синтез может объединить несколько предложений. Один итог может относиться к нескольким линзам. Неоднозначный вклад показан отдельной группой.
+- Studio detects RevMux processes owned by the current user through open files. Very short runs can finish between scans. To import past runs, select **История → Открыть архив…** and choose the tasks directory, typically `.revmux/tasks`.
+- Studio writes standard RevMux configuration and Markdown files. Alias links live in `~/.config/revmux/.studio-aliases.json`. Project overrides stay in the selected project's `.revmux` directory.
+- Local summaries in `~/Library/Application Support/RevMux Studio/analytics-v1.json` include paths, names and counters. They omit prompt text, responses and findings text. For missing Codex counters, Studio looks for a unique local `codex exec` match by full prompt and start time. See [data sources and price calculations](docs/guide.ru.md#время-токены-и-цена-ревью).
+- API prices are estimates. A range means the input/output split is missing. **≥** marks partial coverage and **—** marks unavailable data. A new round does not prove that code changed between reviews.
+- Model lists come from locally installed executors where available. The executors may contact their providers. Studio does not require a separate server.
 
-**Охват истории.** В обычном режиме Studio ищет `.revmux/tasks` в каталогах проектов `~/Projects`, `~/GolandProjects` и `~/orca/workspaces`, запоминает архивы замеченных активных запусков и учитывает вручную открытые папки. Глубина поиска ограничена соответственно двумя, тремя и двумя уровнями. Отдельные архивы вне этих папок можно открыть вручную. Программа не обходит весь диск.
+## Build from source
 
-В `~/Library/Application Support/RevMux Studio/analytics-v1.json` остаются локальные сводки завершённых ревью, включая пути, имена задач, роли, названия моделей и линз, числа и время. В них нет текста замечаний, инструкций и сообщений. Если рабочую папку удалили, доступна сводка без журнала. С отдельным `--config-dir` или `--tasks-dir` Studio не читает и не записывает общую историю.
-
-## Журнал и оформление
-
-В карточке ревью нажмите «Журнал». Кнопки «Все», «Поиск», «Синтез» и «Проверка» переключают этапы. Ниже находятся кнопки участников и групп проверки. Время, автор и результат выделены отдельно. Ошибки и повторы имеют текстовые метки и цвет. Общая лента показывает сообщения и действия из `events.jsonl`. Для выбранного участника приложение также читает доступные ответы из `agents/`. Результаты этапов берутся из `stages/`. Кнопка «В конец» возвращает к новым событиям. Доступны только данные, которые уже записал RevMux. Роли и этапы с одинаковыми именами имеют отдельные пункты. Приложение ограничивает объём чтения и показывает недавнюю часть журнала. Фильтр скрывает известные признаки секретов, но журнал всё равно может содержать частные данные.
-
-Для выбора темы нажмите значок полукруга на обзоре или откройте меню «Вид». Приложение запоминает выбор.
-
-## Источники моделей
-
-В редакторе приложение запускает запросы к установленным исполнителям в фоне. Для Codex используется `app-server` с запросом `model/list`, для AGY — `agy models`, для Claude Code — ответ `initialize` в режиме `--bare`. Запросы не содержат текстов проекта или ревью. Если исполнитель недоступен, приложение предлагает модели из профилей и встроенных шаблонов. Уже сохранённое имя остаётся доступно, даже если его нет в новом каталоге. Доступ к модели и авторизация зависят от исполнителя. RevMux v0.4.1 поддерживает `agy`, `codex` и `claude`.
-
-## Ограничения
-
-Монитор читает открытые файлы процессов `revmux` текущего пользователя через системный API macOS. Период проверки около секунды. Очень короткий запуск может пройти между проверками. Приложение не читает аргументы процессов. Нужен доступ на чтение каталога задач. После закрытия окна наблюдение прекращается, CLI продолжает работу.
-
-При правке назначений сохраняется исходный текст инструкции после YAML-заголовка. При записи заголовка могут измениться форматирование и комментарии YAML. Перед записью приложение проверяет настройки на временной копии через `revmux config`. При замене существующего файла старая версия остаётся рядом в скрытом файле `.revmux-mac-*.bak`. Резервные копии могут содержать личные инструкции. Не публикуйте их. Символьные ссылки в пути к редактируемым файлам не поддерживаются.
-
-Если связанный проект недоступен, Studio остановит массовое обновление. При ошибке замены файлов Studio пытается вернуть предыдущие версии. При аварийном завершении процесса между заменами часть файлов может остаться обновлённой. В этом случае проверьте профили и файл связей по резервным копиям.
-
-## Сборка и проверка
-
-Нужны macOS, Command Line Tools, Rust с Cargo и установленный RevMux. Проверено на Apple Silicon с RevMux v0.4.1. Для интеграционных тестов профилей используется `/opt/homebrew/bin/revmux`.
+Use macOS on Apple silicon, Xcode Command Line Tools, and stable Rust with Cargo. The CLI compatibility checks use RevMux **0.4.1** and **0.6.0**.
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked --all-targets -- --include-ignored
+git clone https://github.com/krajcik/revmux-studio.git
+cd revmux-studio
 ./build-app.sh
+open "target/release/RevMux Studio.app"
 ```
 
-Результат сборки — `target/release/RevMux Studio.app` с локальной подписью. Исполняемый файл `revmux-ui` поддерживает `--config-dir <папка>` для отдельного каталога настроек и `--tasks-dir <папка>` для открытия архива. В обычном режиме используется `~/.config/revmux`. Для проверки внешних запусков тесты подменяют исполнителей в изолированном окружении дочернего процесса. Тест каталогов с флагом `--include-ignored` запрашивает установленные AGY, Codex и Claude Code.
+See [Contributing](CONTRIBUTING.md) for tests, a debug build and a separate configuration directory.
+
+## License
+
+[MIT](LICENSE). RevMux Studio is an independent project. [RevMux](https://github.com/umputun/revmux) is maintained separately by its upstream authors.

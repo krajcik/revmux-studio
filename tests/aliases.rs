@@ -6,7 +6,7 @@ fn setup() -> (tempfile::TempDir, Target, Target) {
     let root = tmp.path().canonicalize().unwrap();
     let user = Target {
         config_dir: root.join("user"),
-        cli: "/opt/homebrew/bin/revmux".into(),
+        cli: "revmux".into(),
         project: None,
     };
     let project = Target {
@@ -328,7 +328,7 @@ if [ -e "${0%/*}/armed" ]; then
     chmod 600 "$2/.studio-aliases.json" || exit 1
     rm "${0%/*}/armed" || exit 1
 fi
-exec /opt/homebrew/bin/revmux "$@"
+exec revmux "$@"
 "#,
     )
     .unwrap();

@@ -7,7 +7,7 @@ fn new_lens_works_without_readable_lens_texts() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let user = Target {
-        cli: "/opt/homebrew/bin/revmux".into(),
+        cli: "revmux".into(),
         config_dir: root.join("user"),
         project: None,
     };
@@ -69,7 +69,7 @@ fn new_lens_preserves_existing_files_and_rejects_unsafe_names() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let user = Target {
-        cli: "/opt/homebrew/bin/revmux".into(),
+        cli: "revmux".into(),
         config_dir: root.join("user"),
         project: None,
     };
