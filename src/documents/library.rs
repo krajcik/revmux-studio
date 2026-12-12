@@ -36,6 +36,7 @@ impl Documents {
             return true;
         }
         self.screen = Screen::Library;
+        self.descriptions.clear();
         self.doc = None;
         self.status = None;
         self.field = None;
@@ -123,7 +124,12 @@ impl Documents {
         w: f64,
         h: f64,
     ) -> Id<NSView> {
-        if self.descriptions.is_empty() && !self.catalog.lenses.is_empty() && self.job.is_none() {
+        let reload = self.screen == Screen::ReloadLibrary;
+        if !reload
+            && self.descriptions.is_empty()
+            && !self.catalog.lenses.is_empty()
+            && self.job.is_none()
+        {
             let catalog = self.catalog.clone();
             self.job = Some(thread::spawn(move || {
                 Ok(ResultView::Descriptions(
@@ -145,11 +151,23 @@ impl Documents {
         let new = d.button(
             root,
             rect(w - 151., 13., 130., 32.),
-            "Новая линза",
-            Action::Document(Cmd::NewLens),
+            if reload {
+                "Обновить"
+            } else {
+                "Новая линза"
+            },
+            Action::Document(if reload {
+                Cmd::ReloadLenses
+            } else {
+                Cmd::NewLens
+            }),
         );
         new.setEnabled(idle);
-        new.setToolTip(Some(ns_string!("Создать инструкцию в выбранном слое")));
+        new.setToolTip(Some(if reload {
+            ns_string!("Перечитать каталог после записи файла")
+        } else {
+            ns_string!("Создать инструкцию в выбранном слое")
+        }));
         let layer = if self.target.project.is_some() {
             "Настройки проекта"
         } else {
@@ -164,7 +182,12 @@ impl Documents {
         if self.error {
             label.setTextColor(Some(&NSColor::systemRedColor()));
         }
-        let mut rows: Vec<_> = self.catalog.lenses.iter().enumerate().collect();
+        let names = if reload {
+            &[][..]
+        } else {
+            self.catalog.lenses.as_slice()
+        };
+        let mut rows: Vec<_> = names.iter().enumerate().collect();
         // Keep the lens just saved visible at the start of the list.
         if let Some(index) = rows.iter().position(|(_, name)| **name == self.name) {
             rows[..=index].rotate_right(1);

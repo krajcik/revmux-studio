@@ -10,12 +10,14 @@ mod library;
 enum Screen {
     Texts,
     Library,
+    ReloadLibrary,
     Lens,
 }
 
 #[derive(Clone, Copy)]
 pub enum Cmd {
     NewLens,
+    ReloadLenses,
     EditLens(usize),
     CopyLens(usize),
     Assign(usize),
@@ -36,7 +38,8 @@ enum ResultView {
     Descriptions(Vec<String>),
     Valid,
     Saved(Box<(Catalog, Prompt)>),
-    NeedReload(String),
+    NeedReload(String, String),
+    Reloaded(Box<Catalog>),
 }
 type Job = JoinHandle<Result<ResultView, String>>;
 
@@ -449,12 +452,24 @@ impl Documents {
                 self.replace(mtm, doc);
                 String::new()
             }
-            Ok(ResultView::NeedReload(error)) => {
+            Ok(ResultView::Reloaded(catalog)) => {
+                self.catalog = *catalog;
+                self.descriptions.clear();
+                self.screen = Screen::Library;
+                "Каталог линз обновлён.".into()
+            }
+            Ok(ResultView::NeedReload(name, error)) => {
                 self.changed = true;
                 self.doc = None;
                 self.error = true;
                 self.view.view.setEditable(false);
-                format!("Файл записан. Вернитесь в настройки для обновления. {error}")
+                if self.screen == Screen::Lens {
+                    self.screen = Screen::ReloadLibrary;
+                    self.name = name;
+                    format!("Файл записан. Обновите каталог линз. {error}")
+                } else {
+                    format!("Файл записан. Вернитесь в настройки для обновления. {error}")
+                }
             }
             Ok(ResultView::Saved(result)) => {
                 let (catalog, saved) = *result;
@@ -479,6 +494,14 @@ impl Documents {
             return Ok(());
         }
         match cmd {
+            Cmd::ReloadLenses => {
+                let target = self.target.clone();
+                self.message = "Обновляю каталог линз…".into();
+                self.error = false;
+                self.job = Some(thread::spawn(move || {
+                    target.load().map(|c| ResultView::Reloaded(Box::new(c)))
+                }));
+            }
             Cmd::NewLens => self.new_lens(mtm)?,
             Cmd::EditLens(i) | Cmd::CopyLens(i) => {
                 self.open_lens(mtm, i, matches!(cmd, Cmd::CopyLens(_)))?
@@ -553,7 +576,7 @@ impl Documents {
                 self.edited();
             }
             Cmd::Copy | Cmd::Save | Cmd::Validate => {
-                if self.screen == Screen::Library {
+                if self.doc.is_none() {
                     return Ok(());
                 }
                 let mut name = self.name.clone();
@@ -594,7 +617,7 @@ impl Documents {
                     });
                     Ok(match after {
                         Ok(pair) => ResultView::Saved(Box::new(pair)),
-                        Err(error) => ResultView::NeedReload(error),
+                        Err(error) => ResultView::NeedReload(name, error),
                     })
                 }));
             }
@@ -605,7 +628,7 @@ impl Documents {
 
 impl Documents {
     pub fn draw(&mut self, root: &NSView, d: &Delegate, w: f64, h: f64) -> Id<NSView> {
-        if self.screen == Screen::Library {
+        if matches!(self.screen, Screen::Library | Screen::ReloadLibrary) {
             return self.draw_library(root, d, w, h);
         }
         let idle = self.job.is_none();

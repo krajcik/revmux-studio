@@ -87,9 +87,12 @@ fn new_lens_preserves_existing_files_and_rejects_unsafe_names() {
         fs::read_to_string(lenses.join("fresh.md")).unwrap(),
         "External edit"
     );
+    let c = user.load().unwrap();
+    c.validate_prompt(&draft, "symlink", "New text").unwrap();
     let target = root.join("private.md");
     fs::write(&target, "Private").unwrap();
     symlink(&target, lenses.join("symlink.md")).unwrap();
     assert!(c.save_prompt(&draft, "symlink", "New text").is_err());
+    assert_eq!(fs::read_link(lenses.join("symlink.md")).unwrap(), target);
     assert_eq!(fs::read_to_string(target).unwrap(), "Private");
 }
