@@ -18,9 +18,29 @@ const HIDDEN: &str = "[скрыто]";
 
 #[derive(Default)]
 pub struct Transcript {
-    selection: Option<String>,
+    selection: Filter,
     stamps: Vec<(u64, u64, u64, i64, i64)>,
     text: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Stage(String),
+    Agent(String),
+}
+
+impl Filter {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Agent(name) => ident(name),
+            Self::Stage(name) => {
+                matches!(name.as_str(), "find" | "synthesis" | "verify") || verify_group(name)
+            }
+        }
+    }
 }
 
 fn round(dir: &Path) -> io::Result<File> {
@@ -73,10 +93,9 @@ fn ident(s: &str) -> bool {
         && !s.contains(['/', '\\'])
         && !s.chars().any(char::is_control)
 }
-fn participant(s: &str) -> bool {
-    ident(s)
-        || s.strip_prefix("verify ")
-            .is_some_and(|group| group.len() <= 128 && group.split('/').all(ident))
+fn verify_group(s: &str) -> bool {
+    s.strip_prefix("verify ")
+        .is_some_and(|group| ident(s) || group.len() <= 128 && group.split('/').all(ident))
 }
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
@@ -244,7 +263,7 @@ fn stamp_at(v: &Value) -> &str {
     }
 }
 
-fn events(rows: &[u8], agent: Option<&str>, clipped: bool) -> (String, bool) {
+fn events(rows: &[u8], filter: &Filter, clipped: bool) -> (String, bool) {
     let mut out = String::new();
     let mut results = false;
     let mut stage = String::new();
@@ -257,19 +276,29 @@ fn events(rows: &[u8], agent: Option<&str>, clipped: bool) -> (String, bool) {
         if kind == "stage" {
             field(&v, "stage").clone_into(&mut stage);
         }
-        if !who.is_empty() && !participant(who) {
+        if !who.is_empty() && !ident(who) && !verify_group(who) {
             continue;
         }
-        // Before the first retained stage marker, finder events still identify their own role.
-        let finder = stage == "find"
-            || (clipped
-                && stage.is_empty()
-                && !who.is_empty()
-                && !matches!(who, "synthesis" | "verify")
-                && !who.starts_with("verify "));
-        if agent.is_some_and(|a| {
-            who != a && !(a == "verify" && who.starts_with("verify ")) && !(a == "find" && finder)
-        }) {
+        // A clipped prefix cannot identify which stage emitted an event under a shared name.
+        let implied = match who {
+            "synthesis" | "verify" => who,
+            s if s.starts_with("verify ") => "verify",
+            _ => "find",
+        };
+        let phase = if stage.is_empty() && (!clipped || implied == "find") {
+            implied
+        } else {
+            &stage
+        };
+        let show = match filter {
+            Filter::All => true,
+            Filter::Agent(name) => {
+                kind != "stage" && who == name && (implied == "find" || phase == "find")
+            }
+            Filter::Stage(name) if name.starts_with("verify ") => phase == "verify" && who == name,
+            Filter::Stage(name) => phase == name && !who.is_empty(),
+        };
+        if !show {
             continue;
         }
         let label = match kind {
@@ -292,7 +321,8 @@ fn events(rows: &[u8], agent: Option<&str>, clipped: bool) -> (String, bool) {
             "agent_degraded" | "degraded" | "agent_retried" | "retry" => failure(text).into(),
             "findings" => {
                 let details = findings(&v, None);
-                results |= agent == Some(who) && !details.is_empty();
+                results |= matches!(filter, Filter::Stage(name) if name != "find" && name == who)
+                    && !details.is_empty();
                 details
             }
             _ => public(text),
@@ -393,23 +423,41 @@ fn responses(rows: &[u8], whole: bool, clipped: bool) -> String {
 
 impl Transcript {
     pub fn read(&mut self, dir: &Path, agent: Option<&str>) -> Result<String, String> {
-        if agent.is_some_and(|a| !participant(a)) {
+        let filter = match agent {
+            None => Filter::All,
+            Some(a) if matches!(a, "find" | "synthesis" | "verify") || a.starts_with("verify ") => {
+                Filter::Stage(a.into())
+            }
+            Some(a) => Filter::Agent(a.into()),
+        };
+        self.read_filtered(dir, &filter)
+    }
+
+    pub fn read_filtered(&mut self, dir: &Path, filter: &Filter) -> Result<String, String> {
+        if !filter.valid() {
             return Err("Недопустимое имя участника.".into());
         }
         let root = round(dir).map_err(|_| IO)?;
         let mut paths = vec![String::from("events.jsonl")];
-        match agent {
-            Some("synthesis") => paths.push("stages/2-synthesized.json".into()),
-            Some(a) if a == "verify" || a.starts_with("verify ") => {
-                paths.push("stages/3-verified.json".into())
+        let name = match filter {
+            Filter::All => "",
+            Filter::Stage(s) => {
+                paths.push(
+                    match s.as_str() {
+                        "find" => "stages/1-found.json",
+                        "synthesis" => "stages/2-synthesized.json",
+                        _ => "stages/3-verified.json",
+                    }
+                    .into(),
+                );
+                s.as_str()
             }
-            Some("find") => paths.push("stages/1-found.json".into()),
-            Some(a) => {
+            Filter::Agent(a) => {
                 paths.push(format!("agents/{a}.log"));
                 paths.push(format!("agents/{a}.jsonl"));
+                a.as_str()
             }
-            None => {}
-        }
+        };
         let mut files = Vec::new();
         let mut stamps = Vec::new();
         for path in &paths {
@@ -425,7 +473,7 @@ impl Transcript {
             );
             files.push(file);
         }
-        if stamps == self.stamps && self.selection.as_deref() == agent {
+        if stamps == self.stamps && &self.selection == filter {
             return Ok(self.text.clone());
         }
         let mut out = String::new();
@@ -452,14 +500,14 @@ impl Transcript {
                 bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default()
             };
             if path == "events.jsonl" {
-                (out, has_results) = events(rows, agent, start != 0);
+                (out, has_results) = events(rows, filter, start != 0);
                 if start != 0 {
                     out.insert_str(0, "…\n");
                 }
             } else {
                 let details = if stage {
                     serde_json::from_slice(rows)
-                        .map(|v| findings(&v, agent.and_then(|a| a.strip_prefix("verify "))))
+                        .map(|v| findings(&v, name.strip_prefix("verify ")))
                         .unwrap_or_default()
                 } else {
                     responses(rows, start == 0 && path.ends_with(".log"), start != 0)
@@ -467,7 +515,7 @@ impl Transcript {
                 if !details.is_empty() {
                     out.push_str(&format!(
                         "\n{} · {}\n{}\n",
-                        public(agent.unwrap_or_default()),
+                        public(name),
                         if stage {
                             "Итог этапа"
                         } else {
@@ -483,7 +531,7 @@ impl Transcript {
             out.replace_range(..cut, "…\n");
         }
         self.stamps = stamps;
-        self.selection = agent.map(str::to_owned);
+        self.selection.clone_from(filter);
         self.text.clone_from(&out);
         Ok(out)
     }

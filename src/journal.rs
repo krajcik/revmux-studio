@@ -1,7 +1,10 @@
 use crate::{Action, Delegate, ui::*};
 use objc2_app_kit::*;
 use objc2_foundation::{MainThreadMarker, NSString};
-use revmux_mac::{monitor::Run, transcript::Transcript};
+use revmux_mac::{
+    monitor::Run,
+    transcript::{Filter, Transcript},
+};
 use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -10,10 +13,10 @@ use std::{
 
 pub struct Journal {
     text: TextArea,
-    names: Vec<String>,
+    filters: Vec<Filter>,
     labels: Vec<String>,
     selected: usize,
-    tx: Sender<(usize, String)>,
+    tx: Sender<(usize, Filter)>,
     rx: Receiver<(usize, String)>,
     data: String,
     title: String,
@@ -24,25 +27,24 @@ impl Journal {
         let (tx, requests) = mpsc::channel();
         let (updates, rx) = mpsc::sync_channel(1);
         let dir = r.dir.clone();
-        let mut names = vec![String::new()];
+        let mut filters = vec![Filter::All];
         let mut labels = vec!["Все участники и этапы".to_owned()];
         for (name, label) in [
             ("find", "Поиск"),
             ("synthesis", "Синтез"),
             ("verify", "Проверка"),
         ] {
-            names.push(name.into());
+            filters.push(Filter::Stage(name.into()));
             labels.push(label.into());
         }
 
         thread::spawn(move || {
             let mut reader = Transcript::default();
             let mut index = 0;
-            let mut key = String::new();
+            let mut filter = Filter::All;
             let mut last = None;
             loop {
-                let agent = (!key.is_empty()).then_some(key.as_str());
-                let line = reader.read(&dir, agent).unwrap_or_else(|e| e);
+                let line = reader.read_filtered(&dir, &filter).unwrap_or_else(|e| e);
                 if last.as_ref() != Some(&line) {
                     if updates.send((index, line.clone())).is_err() {
                         break;
@@ -50,8 +52,8 @@ impl Journal {
                     last = Some(line);
                 }
                 match requests.recv_timeout(Duration::from_millis(700)) {
-                    Ok((i, who)) => {
-                        key = who;
+                    Ok((i, selected)) => {
+                        filter = selected;
                         index = i;
                         last = None;
                     }
@@ -62,7 +64,7 @@ impl Journal {
         });
         let mut log = Self {
             text: TextArea::new(mtm, false, "Журнал RevMux"),
-            names,
+            filters,
             labels,
             selected: 0,
             tx,
@@ -75,26 +77,32 @@ impl Journal {
     }
 
     pub fn sync_sources(&mut self, r: &Run) -> bool {
-        let before = self.names.len();
+        let before = self.filters.len();
         for a in &r.agents {
-            if self.names.contains(&a.name) {
+            if let Some(group) = a.name.strip_prefix("verify ") {
+                let stage = Filter::Stage(a.name.clone());
+                if stage.valid() && !self.filters.contains(&stage) {
+                    self.filters.push(stage);
+                    self.labels.push(format!("Проверка · {group}"));
+                }
+            }
+            let agent = Filter::Agent(a.name.clone());
+            if !agent.valid() || self.filters.contains(&agent) {
                 continue;
             }
-            self.names.push(a.name.clone());
-            let label = if let Some(group) = a.name.strip_prefix("verify ") {
-                format!("Проверка · {group}")
-            } else if a.lenses.is_empty() || a.lenses.len() == 1 && a.lenses[0] == a.name {
-                a.name.clone()
+            self.filters.push(agent);
+            let label = if a.lenses.is_empty() || a.lenses.len() == 1 && a.lenses[0] == a.name {
+                format!("Участник · {}", a.name)
             } else {
-                format!("{} · {}", a.name, a.lenses.join(", "))
+                format!("Участник · {} · {}", a.name, a.lenses.join(", "))
             };
             self.labels.push(label);
         }
-        self.names.len() != before
+        self.filters.len() != before
     }
 
     pub fn select(&mut self, index: usize) {
-        if index >= self.names.len() || self.selected == index {
+        if index >= self.filters.len() || self.selected == index {
             return;
         }
         self.selected = index;
@@ -102,7 +110,7 @@ impl Journal {
         self.text
             .view
             .setString(&NSString::from_str("Читаю журнал…"));
-        let _ = self.tx.send((index, self.names[index].clone()));
+        let _ = self.tx.send((index, self.filters[index].clone()));
     }
 
     pub fn update(&mut self) {
@@ -147,7 +155,7 @@ impl Journal {
             rect(23., 54., w - 194., 29.),
             &self.labels,
             &self.labels[self.selected],
-            "Показать сообщения участника или этапа",
+            "Общая лента показывает события из events.jsonl. Для просмотра подробного ответа выберите участника.",
         );
         d.bind(&filter, Action::FilterLog(0));
         d.button(

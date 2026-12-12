@@ -1,4 +1,4 @@
-use revmux_mac::transcript::Transcript;
+use revmux_mac::transcript::{Filter, Transcript};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -224,8 +224,24 @@ fn find_stage_survives_a_clipped_stage_marker() {
         &ev,
         json!({"kind":"agent_activity","agent":"verify src","text":"Verifier message"}),
     );
-    let view = Transcript::default().read(d.path(), Some("find")).unwrap();
+    let mut log = Transcript::default();
+    let view = log.read(d.path(), Some("find")).unwrap();
     assert!(view.contains("Finder message") && !view.contains("Verifier message"));
+    for filter in [
+        Filter::Stage("verify src".into()),
+        Filter::Agent("verify src".into()),
+    ] {
+        assert!(
+            !log.read_filtered(d.path(), &filter)
+                .unwrap()
+                .contains("Verifier message")
+        );
+    }
+    assert!(
+        log.read(d.path(), None)
+            .unwrap()
+            .contains("Verifier message")
+    );
 }
 
 #[test]
@@ -268,6 +284,90 @@ fn group_event_keeps_other_groups_in_the_final_stage_result() {
         .read(d.path(), Some("verify"))
         .unwrap();
     assert!(view.contains("Source finding") && view.contains("Root finding"));
+}
+
+#[test]
+fn stage_names_select_separate_participant_events_and_replies() {
+    let d = tempdir().unwrap();
+    let ev = d.path().join("events.jsonl");
+    let agents = d.path().join("agents");
+    let stages = d.path().join("stages");
+    fs::create_dir(&agents).unwrap();
+    fs::create_dir(&stages).unwrap();
+    let names = ["find", "synthesis", "verify", "verify src"];
+    record(&ev, json!({"kind":"stage","stage":"find"}));
+    for name in names {
+        record(
+            &ev,
+            json!({"kind":"findings","agent":name,"findings":[{"title":format!("role [{name}]")}]}),
+        );
+        record(
+            &agents.join(format!("{name}.jsonl")),
+            json!({"event":"result","result":{"response":format!("reply [{name}]")}}),
+        );
+    }
+    for (stage, file) in [
+        ("find", "1-found"),
+        ("synthesis", "2-synthesized"),
+        ("verify", "3-verified"),
+    ] {
+        let snapshot =
+            json!({"findings":[{"file":"src/ui.rs","title":format!("snapshot [{stage}]")}]});
+        fs::write(stages.join(format!("{file}.json")), snapshot.to_string()).unwrap();
+        if stage != "find" {
+            record(&ev, json!({"kind":"stage","stage":stage}));
+            record(
+                &ev,
+                json!({"kind":"agent_activity","agent":stage,"text":format!("stage [{stage}]")}),
+            );
+        }
+    }
+    record(
+        &ev,
+        json!({"kind":"agent_activity","agent":"verify src","text":"stage [group]"}),
+    );
+    let mut log = Transcript::default();
+    for name in names {
+        let stage = log
+            .read_filtered(d.path(), &Filter::Stage(name.into()))
+            .unwrap();
+        let agent = log
+            .read_filtered(d.path(), &Filter::Agent(name.into()))
+            .unwrap();
+        assert!(
+            agent.contains(&format!("role [{name}]")) && agent.contains(&format!("reply [{name}]"))
+        );
+        assert!(
+            !agent.contains("stage [") && !agent.contains("snapshot [") && !agent.contains("Этап")
+        );
+        assert_eq!(agent.matches("role [").count(), 1);
+        assert_eq!(agent.matches("reply [").count(), 1);
+        assert!(!stage.contains("reply ["));
+        let phase = if name == "verify src" { "verify" } else { name };
+        assert!(stage.contains(&format!("snapshot [{phase}]")));
+        if name == "find" {
+            assert_eq!(stage.matches("role [").count(), 4);
+            assert!(!stage.contains("stage ["));
+        } else {
+            assert!(!stage.contains("role ["));
+            let label = if name == "verify src" { "group" } else { name };
+            assert!(stage.contains(&format!("stage [{label}]")));
+        }
+        assert_eq!(log.read(d.path(), Some(name)).unwrap(), stage);
+    }
+    assert!(
+        !log.read_filtered(d.path(), &Filter::All)
+            .unwrap()
+            .contains("reply [")
+    );
+    assert!(
+        log.read_filtered(d.path(), &Filter::Agent("verify src/ui".into()))
+            .is_err()
+    );
+    assert!(
+        log.read_filtered(d.path(), &Filter::Stage("verify src/ui".into()))
+            .is_ok()
+    );
 }
 
 #[test]
