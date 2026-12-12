@@ -45,6 +45,7 @@ pub struct Agent {
 #[derive(Default)]
 pub struct Monitor {
     rounds: HashMap<PathBuf, Cached>,
+    active_order: HashMap<PathBuf, usize>,
     roots: Vec<PathBuf>,
     listed: Option<Instant>,
     archive_warnings: Vec<String>,
@@ -282,15 +283,35 @@ impl Monitor {
             cached.refresh(active, &mut warnings);
         }
         let mut runs: Vec<_> = self.rounds.values().map(|c| c.run.clone()).collect();
-        runs.sort_by(|a, b| {
-            (b.state == State::Running)
-                .cmp(&(a.state == State::Running))
-                .then_with(|| instant_key(&b.updated).cmp(&instant_key(&a.updated)))
-                .then(a.dir.cmp(&b.dir))
-        });
+        self.sort_runs(&mut runs);
         warnings.sort_unstable();
         warnings.dedup();
         Snapshot { runs, warnings }
+    }
+
+    fn sort_runs(&mut self, runs: &mut [Run]) {
+        runs.sort_by(|a, b| {
+            match (a.state, b.state) {
+                (State::Running, State::Running) => {
+                    let rank =
+                        |r: &Run| self.active_order.get(&r.dir).copied().unwrap_or(usize::MAX);
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then_with(|| instant_key(&a.started).cmp(&instant_key(&b.started)))
+                }
+                (State::Running, _) => std::cmp::Ordering::Less,
+                (_, State::Running) => std::cmp::Ordering::Greater,
+                _ => instant_key(&b.updated).cmp(&instant_key(&a.updated)),
+            }
+            .then_with(|| a.dir.cmp(&b.dir))
+        });
+        self.active_order.clear();
+        self.active_order.extend(
+            runs.iter()
+                .take_while(|r| r.state == State::Running)
+                .enumerate()
+                .map(|(i, r)| (r.dir.clone(), i)),
+        );
     }
 }
 
@@ -819,6 +840,49 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         monitor.listed = None;
         assert!(!monitor.scan(&roots).runs.iter().any(|r| r.dir == dir));
+    }
+    #[test]
+    fn active_order_survives_updates_and_appends_new_rounds() {
+        let early = "2026-12-01T00:00:00Z";
+        let middle = "2026-12-01T00:00:01Z";
+        let late = "2026-12-01T00:00:02Z";
+        let run = |dir: &str, started: &str, updated: &str| Run {
+            dir: dir.into(),
+            started: started.into(),
+            updated: updated.into(),
+            state: State::Running,
+            ..Run::default()
+        };
+        let mut monitor = Monitor::default();
+        let mut runs = vec![run("a", middle, early), run("b", early, middle)];
+        fn dirs(runs: &[Run]) -> Vec<&str> {
+            runs.iter().map(|r| r.dir.to_str().unwrap()).collect()
+        }
+
+        monitor.sort_runs(&mut runs);
+        assert_eq!(dirs(&runs), ["b", "a"]);
+        runs[1].updated = late.into();
+        monitor.sort_runs(&mut runs);
+        assert_eq!(dirs(&runs), ["b", "a"]);
+
+        runs.extend([
+            run("d", middle, late),
+            run("e", early, early),
+            run("c", middle, early),
+        ]);
+        monitor.sort_runs(&mut runs);
+        assert_eq!(dirs(&runs), ["b", "a", "e", "c", "d"]);
+        runs[0].started = late.into();
+        runs[1].updated = middle.into();
+        runs[1].state = State::Complete;
+        runs[2].updated = late.into();
+        runs[2].state = State::Complete;
+        monitor.sort_runs(&mut runs);
+        assert_eq!(dirs(&runs), ["b", "c", "d", "e", "a"]);
+
+        runs[3].state = State::Running;
+        monitor.sort_runs(&mut runs);
+        assert_eq!(dirs(&runs), ["b", "c", "d", "e", "a"]);
     }
     #[test]
     fn ordering_uses_utc_and_subseconds() {
