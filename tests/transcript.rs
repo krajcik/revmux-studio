@@ -602,3 +602,77 @@ fn entries_bound_fields_and_keep_the_recent_utf8_tail_of_a_large_result() {
     assert!(text.len() <= 128 * 1024 && text.starts_with("…\n"));
     assert!(text.contains(&entries[0].body));
 }
+
+#[test]
+fn event_text_is_redacted_before_showing_fields_and_plain_arrays_remain_visible() {
+    let dir = tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let sensitive = json!({"findings":[{"title":"Authorization: Bearer","body":"DemoValue42"}]});
+    for text in [sensitive.to_string(), "[1, 2, 3]".into()] {
+        record(
+            &events,
+            json!({"kind":"agent_activity","agent":"a","text":text}),
+        );
+    }
+    let filter = Filter::Agent("a".into());
+    fs::create_dir(dir.path().join("agents")).unwrap();
+    let log = dir.path().join("agents/a.jsonl");
+    for text in ["[1, 2, 3]", r#"[{"type":"system","text":"PRIVATE"}]"#] {
+        record(
+            &log,
+            json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+        );
+    }
+    let mut reader = Transcript::default();
+    let rows = reader.entries(dir.path(), &filter).unwrap();
+    assert_eq!(
+        rows.iter().map(|e| e.body.as_str()).collect::<Vec<_>>(),
+        ["[скрыто]", "[1, 2, 3]", "[1, 2, 3]"]
+    );
+    let legacy = reader.read_filtered(dir.path(), &filter).unwrap();
+    assert!(!legacy.contains("DemoValue42") && !legacy.contains("PRIVATE"));
+}
+
+#[test]
+fn finding_metadata_does_not_hide_a_full_stage_snapshot() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("stages")).unwrap();
+    fs::write(
+        dir.path().join("stages/3-verified.json"),
+        r#"{"findings":[{"title":"Полный результат","file":" ","line":10,"fix":"  "}]}"#,
+    )
+    .unwrap();
+    record(
+        &dir.path().join("events.jsonl"),
+        json!({"kind":"findings","agent":"verify","findings":[{"file":"src/ui.rs","severity":"major","body":" "}]}),
+    );
+    let entries = Transcript::default()
+        .entries(dir.path(), &Filter::Stage("verify".into()))
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].body, "Файл: src/ui.rs\nВажность: major");
+    assert_eq!(entries[1].body, "Полный результат");
+}
+
+#[test]
+fn display_limit_drops_a_header_if_its_last_character_does_not_fit() {
+    let dir = tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    record(
+        &events,
+        json!({"kind":"agent_activity","agent":"a","text":"я"}),
+    );
+    // Leave space for the older header and only one byte of its Cyrillic message.
+    let size = 128 * 1024 - "…\n—  a  Сообщение  \n—  a  Результат  \n".len() - 1;
+    let mut findings = vec![json!({"title":"x".repeat(2000)}); size / 2002];
+    findings.push(json!({"title":"x".repeat(size % 2002)}));
+    record(
+        &events,
+        json!({"kind":"findings","agent":"a","findings":findings}),
+    );
+    let entries = Transcript::default()
+        .entries(dir.path(), &Filter::All)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].body.len(), size);
+}

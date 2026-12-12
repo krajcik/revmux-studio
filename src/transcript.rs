@@ -226,7 +226,8 @@ fn failure(text: &str) -> &'static str {
     "Сбой исполнителя"
 }
 
-fn findings(v: &Value, group: Option<&str>) -> String {
+fn findings(v: &Value, group: Option<&str>) -> (String, bool) {
+    let mut has_details = false;
     let mut lines = Vec::new();
     for key in [
         "findings",
@@ -256,11 +257,12 @@ fn findings(v: &Value, group: Option<&str>) -> String {
                 ("reason", "Обоснование: "),
                 ("fix", "Исправление: "),
             ] {
-                let value = field(f, key);
+                let value = public(field(f, key));
                 if value.is_empty() {
                     continue;
                 }
-                let mut line = format!("{label}{}", public(value));
+                has_details |= !matches!(key, "file" | "severity");
+                let mut line = format!("{label}{value}");
                 if key == "file"
                     && let Some(n) = f["line"].as_u64().filter(|n| *n > 0)
                 {
@@ -277,9 +279,9 @@ fn findings(v: &Value, group: Option<&str>) -> String {
         }
     }
     if lines.is_empty() && v["findings"].as_array().is_some_and(Vec::is_empty) {
-        return "Замечаний нет".into();
+        return ("Замечаний нет".into(), true);
     }
-    lines.join("\n\n")
+    (lines.join("\n\n"), has_details)
 }
 
 fn stamp_at(v: &Value) -> &str {
@@ -356,12 +358,19 @@ fn events(rows: &[u8], filter: &Filter, clipped: bool) -> (Vec<Entry>, bool) {
             "agent_progress" | "progress" => progress(text),
             "agent_degraded" | "degraded" | "agent_retried" | "retry" => failure(text).into(),
             "findings" => {
-                let details = findings(&v, None);
+                let (details, has_details) = findings(&v, None);
                 results |= matches!(filter, Filter::Stage(name) if name != "find" && name == who)
-                    && !details.is_empty();
+                    && has_details;
                 details
             }
-            _ => reply(text),
+            _ => {
+                let safe = public(text);
+                if safe != HIDDEN && text.trim_start().starts_with(['{', '[']) {
+                    reply(text)
+                } else {
+                    safe
+                }
+            }
         };
         let who = if who.is_empty() {
             "RevMux".into()
@@ -387,11 +396,20 @@ fn reply(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.starts_with('{') {
         return serde_json::from_str(trimmed)
-            .map(|v| findings(&v, None))
+            .map(|v| findings(&v, None).0)
             .unwrap_or_default();
     }
-    if trimmed.starts_with('[') && serde_json::from_str::<Value>(trimmed).is_ok() {
-        return String::new();
+    if trimmed.starts_with('[')
+        && let Ok(Value::Array(values)) = serde_json::from_str(trimmed)
+    {
+        for value in values {
+            match value {
+                Value::Array(_) | Value::Object(_) => return String::new(),
+                Value::String(s) if s.trim_start().starts_with(['{', '[']) => return String::new(),
+                Value::String(s) if public(&s) == HIDDEN => return HIDDEN.into(),
+                _ => {}
+            }
+        }
     }
     public(trimmed)
 }
@@ -412,7 +430,7 @@ fn responses(rows: &[u8], whole: bool, clipped: bool, name: &str, out: &mut Vec<
         && v.as_object().is_some_and(|object| object.len() == 1)
         && v["findings"].is_array()
     {
-        push(stamp_at(&v), findings(&v, None));
+        push(stamp_at(&v), findings(&v, None).0);
         return;
     }
     let mut partial_at = String::new();
@@ -592,7 +610,7 @@ impl Transcript {
                 clipped = start != 0;
             } else if stage {
                 if let Ok(v) = serde_json::from_slice(rows) {
-                    let body = findings(&v, name.strip_prefix("verify "));
+                    let (body, _) = findings(&v, name.strip_prefix("verify "));
                     if !body.is_empty() {
                         out.push(Entry {
                             at: stamp_at(&v).into(),
@@ -621,14 +639,17 @@ impl Transcript {
                 clipped = true;
                 break;
             }
-            keep -= 1;
             remaining -= header;
             if entry.body.len() > remaining {
                 let cut = entry.body.ceil_char_boundary(entry.body.len() - remaining);
-                entry.body.drain(..cut);
+                if cut < entry.body.len() {
+                    entry.body.drain(..cut);
+                    keep -= 1;
+                }
                 clipped = true;
                 break;
             }
+            keep -= 1;
             remaining -= entry.body.len();
         }
         out.drain(..keep);
