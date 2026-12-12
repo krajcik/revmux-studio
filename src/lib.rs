@@ -1,4 +1,6 @@
+pub mod accounting;
 pub mod codex_usage;
+pub mod history;
 pub mod metrics;
 pub mod models;
 pub mod monitor;

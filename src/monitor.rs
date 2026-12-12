@@ -7,9 +7,11 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Run {
     pub metrics: crate::metrics::Metrics,
+    #[serde(skip)]
+    pub archived_only: bool,
     pub dir: PathBuf,
     pub task: String,
     pub round: String,
@@ -18,12 +20,14 @@ pub struct Run {
     pub state: State,
     pub started: String,
     pub updated: String,
+    #[serde(skip)]
     pub agents: Vec<Agent>,
+    #[serde(skip)]
     pub events: Vec<String>,
     pub findings: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Running,
     Complete,
