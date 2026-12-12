@@ -451,7 +451,10 @@ fn json_if_changed(path: &Path, last: &mut Option<Stamp>) -> io::Result<Option<V
     let f = regular(path)?;
     let m = f.metadata()?;
     let stamp = (m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-    if m.len() == 0 || Some(stamp) == *last {
+    if m.len() == 0 {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if Some(stamp) == *last {
         return Ok(None);
     }
     if m.len() > 32 * 1024 * 1024 {
@@ -475,7 +478,6 @@ struct Cached {
     skipping: bool,
     seen_live: bool,
     canceled: bool,
-    finished: bool,
     degraded: bool,
     follow: bool,
 }
@@ -506,7 +508,6 @@ impl Cached {
             skipping: false,
             seen_live: false,
             canceled: false,
-            finished: false,
             degraded: false,
             follow: false,
         }
@@ -553,9 +554,10 @@ impl Cached {
             Ok(Some(v)) => {
                 changed = true;
                 self.manifest_metrics = Report::read(&v, true);
-                self.finished = !timestamp(&v, "finished_at").is_empty();
-                if self.finished {
-                    self.run.started = timestamp(&v, "started_at").into();
+                if self.manifest_metrics.finished() {
+                    if self.manifest_metrics.started() {
+                        self.run.started = timestamp(&v, "started_at").into();
+                    }
                     self.run.updated = timestamp(&v, "finished_at").into();
                     self.run.profile = field(&v, "profile").into();
                     self.degraded |= items(&v["degraded"]).next().is_some();
@@ -603,6 +605,7 @@ impl Cached {
             Err(e) => {
                 if absent(&e) && self.findings.take().is_some() {
                     self.reports[3] = Report::default();
+                    self.run.findings = None;
                     changed = true;
                 }
                 check(e, "findings.json");
@@ -612,9 +615,9 @@ impl Cached {
         self.seen_live |= active == Some(true);
         self.run.state = if self.canceled {
             State::Canceled
-        } else if self.finished && self.degraded {
+        } else if self.manifest_metrics.finished() && self.degraded {
             State::Degraded
-        } else if self.finished && !failed {
+        } else if self.manifest_metrics.finished() && !failed {
             State::Complete
         } else if active == Some(true) {
             State::Running
@@ -1013,6 +1016,50 @@ mod measurement_tests {
     use std::io::Write;
 
     #[test]
+    fn empty_removed_and_zero_time_reports_release_cached_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let manifest = dir.join("manifest.json");
+        let findings = dir.join("findings.json");
+        fs::write(
+            dir.join("events.jsonl"),
+            r#"{"kind":"stage","stage":"find","at":"1970-01-01T00:00:01Z"}
+"#,
+        )
+        .unwrap();
+        let mut cache = Cached::new(dir.into());
+        for empty in [true, false] {
+            fs::write(&manifest, r#"{"started_at":"0001-01-01T00:00:00Z","finished_at":"1970-01-01T00:00:02Z","duration_ms":1000}"#).unwrap();
+            fs::write(&findings, r#"{"findings":[]}"#).unwrap();
+            cache.refresh(Some(true), &mut vec![]);
+            assert_eq!(cache.run.state, State::Complete);
+            assert_eq!(cache.run.started, "1970-01-01T00:00:01Z");
+            assert_eq!(cache.run.findings, Some(0));
+            if empty {
+                fs::write(&manifest, "").unwrap();
+                fs::write(&findings, "").unwrap();
+            } else {
+                fs::remove_file(&manifest).unwrap();
+                fs::remove_file(&findings).unwrap();
+            }
+            cache.refresh(Some(true), &mut vec![]);
+            assert_eq!(cache.run.state, State::Running);
+            assert!(!cache.run.metrics.finished);
+            assert_eq!(cache.run.metrics.duration_ms, None);
+            assert_eq!(cache.run.findings, None);
+        }
+        fs::write(
+            &manifest,
+            r#"{"finished_at":"0001-01-01T00:00:00Z","duration_ms":0}"#,
+        )
+        .unwrap();
+        cache.refresh(Some(true), &mut vec![]);
+        assert_eq!(cache.run.state, State::Running);
+        assert!(!cache.run.metrics.finished);
+        assert_eq!(cache.run.metrics.duration_ms, None);
+    }
+
+    #[test]
     fn live_snapshots_and_manifest_overlay_parallel_steps_once() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -1072,12 +1119,13 @@ mod measurement_tests {
         write!(events, r#"{{"kind":"agent_done","agent":"verify src/a""#).unwrap();
         fs::write(
             dir.join("manifest.json"),
-            r#"{"finished_at":"2026-02-30T00:00:00Z"}"#,
+            r#"{"finished_at":"2026-02-30T00:00:00Z","tokens":0,"duration_ms":0}"#,
         )
         .unwrap();
         cache.refresh(Some(true), &mut vec![]);
         let m = &cache.run.metrics;
         assert!(!m.finished);
+        assert_eq!(m.duration_ms, None);
         assert_eq!(m.tokens, Some(12));
         assert_eq!(
             (m.stages[0].duration_ms, m.stages[0].tokens),
@@ -1102,7 +1150,13 @@ mod measurement_tests {
             (Some(15), Some(32))
         );
 
-        fs::write(dir.join("manifest.json"),json!({"finished_at":"1970-01-01T00:00:00.220Z","duration_ms":0,"tokens":0,"stages":[{"name":"verify","duration_ms":0}],"agents":[{"name":"find","actual_model":"final","tokens":0}]}).to_string()).unwrap();
+        let manifest = json!({
+            "finished_at":"1970-01-01T00:00:00.220Z", "duration_ms":0, "tokens":0,
+            "stages":[{"name":"verify","duration_ms":0}],
+            "agents":[{"name":"find","actual_model":"final","tokens":0},
+                      {"name":"b","model":"","requested_model":"requested"}]
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         cache.refresh(Some(false), &mut vec![]);
         let m = cache.run.metrics.clone();
         assert!(m.finished);
@@ -1111,6 +1165,7 @@ mod measurement_tests {
             (Some(0), None, Some(0))
         );
         assert_eq!((&*m.steps[0].model, m.steps[0].tokens), ("final", None));
+        assert_eq!(m.steps[1].model, "requested");
         assert_eq!(m.steps.len(), 4);
         cache.refresh(Some(false), &mut vec![]);
         assert_eq!(cache.run.metrics, m);

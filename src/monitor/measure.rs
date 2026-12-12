@@ -149,16 +149,17 @@ impl Events {
                     .flatten()
             });
         metrics.started_ms = metrics.started_ms.or(manifest.start).or(final_stats.start);
-        metrics.duration_ms = manifest
-            .duration
+        let settled_manifest = manifest.end.map(|_| manifest);
+        metrics.duration_ms = settled_manifest
+            .and_then(|r| r.duration)
             .or(final_stats.end.and(final_stats.duration))
             .or_else(|| elapsed(metrics.started_ms, end));
-        metrics.finished = manifest.end.is_some();
+        metrics.finished = manifest.finished();
         if let Some(last) = metrics.stages.last_mut() {
             last.duration_ms = last.duration_ms.or_else(|| elapsed(last.started_ms, end));
         }
 
-        for report in reports.iter().chain([manifest]) {
+        for report in reports.iter().chain(settled_manifest) {
             if let Some(tokens) = report.tokens {
                 metrics.tokens = (tokens > 0).then_some(tokens);
             }
@@ -223,6 +224,14 @@ fn report_time(stats: &Value, key: &str) -> Option<i64> {
 }
 
 impl Report {
+    pub(super) fn finished(&self) -> bool {
+        self.end.is_some()
+    }
+
+    pub(super) fn started(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub(super) fn read(v: &Value, manifest: bool) -> Self {
         let (stats, agents) = if manifest {
             (v, &v["agents"])
@@ -267,6 +276,7 @@ impl Record {
             actual: field(v, "actual_model").into(),
             model: v["model"]
                 .as_str()
+                .filter(|s| identifier(s))
                 .unwrap_or_else(|| field(v, "requested_model"))
                 .into(),
         }
