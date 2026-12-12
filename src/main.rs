@@ -386,6 +386,7 @@ struct Session {
     journal: Option<journal::Journal>,
     page: Page,
     back: Page,
+    stats_back: Page,
     detail: Option<Id<NSView>>,
     offsets: [f64; 8],
 }
@@ -462,6 +463,7 @@ impl Session {
             journal: None,
             page: Page::Home,
             back: Page::Home,
+            stats_back: Page::Home,
             detail: None,
             offsets: [0.; 8],
         }
@@ -590,7 +592,9 @@ impl Session {
                 self.page = if self.page == Page::Journal {
                     self.journal = None;
                     Page::Run
-                } else if matches!(self.page, Page::Run | Page::Stats) {
+                } else if self.page == Page::Stats {
+                    self.stats_back
+                } else if self.page == Page::Run {
                     self.back
                 } else {
                     Page::Home
@@ -615,17 +619,21 @@ impl Session {
                 }
             }
             Action::History => self.page = Page::History,
-            Action::Stats => {
-                self.back = self.page;
+            Action::Stats | Action::TaskSummary => {
+                self.stats_back = self.page;
                 self.page = Page::Stats;
                 self.offsets[Page::Stats as usize] = 0.;
                 self.stats.open(self.runs.filter.clone());
+                if matches!(action, Action::TaskSummary)
+                    && let Some(r) = self.runs.current()
+                {
+                    self.stats.compare(r);
+                }
             }
             Action::Insights(cmd) => {
                 self.stats.act(cmd, d, &mut self.runs);
                 self.offsets[Page::Stats as usize] = 0.;
             }
-            Action::TaskSummary => self.runs.task_summary(d),
             Action::Journal => {
                 if let Some(r) = self.runs.current() {
                     self.journal = Some(journal::Journal::new(d.mtm(), r));
@@ -717,9 +725,18 @@ impl Session {
                 self.runs.list(parent, d, w, h, false)
             }
             Page::History => self.runs.list(parent, d, w, h, true),
-            Page::Stats => self
-                .stats
-                .draw(&self.runs, parent, d, w, h, self.back == Page::History),
+            Page::Stats => self.stats.draw(
+                &self.runs,
+                parent,
+                d,
+                w,
+                h,
+                match self.stats_back {
+                    Page::History => "История",
+                    Page::Run => "К ревью",
+                    _ => "Обзор",
+                },
+            ),
             Page::Texts => self.docs.as_mut().unwrap().draw(parent, d, w, h),
             Page::Journal => self.journal.as_ref().unwrap().draw(parent, d, w, h),
             Page::Run => self.runs.draw(parent, d, w, h, self.back == Page::History),

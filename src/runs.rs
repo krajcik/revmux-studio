@@ -460,12 +460,13 @@ impl Runs {
             .unwrap_or_default();
         let path = hint(
             &doc,
-            rect(31., 55., width - 249., 21.),
+            rect(31., 55., width - 268., 21.),
             &format!(
-                "{}   ·   {}   ·   {}{}",
+                "{}   ·   {}   ·   {}   ·   {}{}",
                 project(run),
                 run.profile,
                 run.started.get(..10).unwrap_or(""),
+                round_label(round),
                 if run.archived_only {
                     "   ·   Сводка без журнала"
                 } else {
@@ -476,8 +477,12 @@ impl Runs {
         path.setToolTip(Some(&NSString::from_str(&run.dir.to_string_lossy())));
         let badge = d.button(
             &doc,
-            rect(width - 205., 53., 178., 25.),
-            &format!("{}  ›", round_label(round)),
+            rect(width - 225., 53., 199., 25.),
+            if round.count > 1 {
+                "Сравнить раунды  ›"
+            } else {
+                "Статистика задачи  ›"
+            },
             Action::TaskSummary,
         );
         badge.setBordered(false);
@@ -544,6 +549,19 @@ impl Runs {
                 label.setToolTip(Some(&NSString::from_str(&detail(&bill))));
             }
         }
+        let note = if bill.tokens == 0 {
+            "Нет счётчиков токенов. Цена API неизвестна."
+        } else if bill.priced == 0 {
+            "Для этой модели нет тарифа API. Учтены только токены."
+        } else if bill.missing_cost() {
+            "≥  Показана известная часть расхода. Наведите на сумму для деталей."
+        } else if bill.low != bill.high {
+            "Диапазон цены указан, потому что нет разбивки токенов на вход и выход."
+        } else {
+            "Цена API рассчитана по стандартным тарифам с учётом кеша."
+        };
+        hint(&doc, rect(30., 167., width - 60., 19.), note)
+            .setToolTip(Some(&NSString::from_str(&detail(&bill))));
         let last = short_time(&run.updated);
         let done = run.agents.iter().filter(|a| a.status == "Завершён").count();
         let errors = run.agents.iter().filter(|a| a.status == "Ошибка").count();
@@ -556,20 +574,20 @@ impl Runs {
             )
         };
         summary.push_str(&format!("   ·   Повторов {}", run.metrics.retries));
-        let retry = hint(&doc, rect(31., 176., width - 248., 20.), &summary);
+        let retry = hint(&doc, rect(31., 199., width - 248., 20.), &summary);
         retry.setToolTip(Some(ns_string!(
-            "Повторы исполнителей в этом раунде. Нажмите номер раунда для сводки задачи."
+            "Повторы исполнителей в этом раунде. Сравните все раунды в статистике задачи."
         )));
         hint(
             &doc,
-            rect(width - 213., 176., 184., 20.),
+            rect(width - 213., 199., 184., 20.),
             &format!("Обновлено   {last}"),
         )
         .setAlignment(NSTextAlignment::Right);
         let x = width - 347.;
         text(
             &doc,
-            rect(31., 210., x - 34., 21.),
+            rect(31., 233., x - 34., 21.),
             "Этапы и участники",
             15.,
             true,
@@ -579,25 +597,13 @@ impl Runs {
             (x + 82., 91., "Токены"),
             (x + 179., 135., "Цена API"),
         ] {
-            hint(&doc, rect(a, 212., z, 20.), key).setAlignment(NSTextAlignment::Right);
+            hint(&doc, rect(a, 235., z, 20.), key).setAlignment(NSTextAlignment::Right);
         }
-        let mut y = 240.;
+        let mut y = 263.;
         for row in rows {
             row.draw(&doc, y, width, active, &mut clocks);
             y += 52.;
         }
-        let note = if bill.tokens == 0 {
-            "Нет счётчиков токенов. Цена API неизвестна."
-        } else if bill.missing_cost() || bill.incomplete {
-            "≥  Показана известная часть расхода. Наведите на сумму для деталей."
-        } else if bill.low != bill.high {
-            "Диапазон цены — для части токенов нет разбивки на вход и выход."
-        } else {
-            "Цена API рассчитана по стандартным тарифам с учётом кеша."
-        };
-        hint(&doc, rect(30., y + 5., width - 60., 19.), note)
-            .setToolTip(Some(&NSString::from_str(&detail(&bill))));
-        y += 26.;
         if !run.events.is_empty() {
             let b = d.button(
                 &doc,
@@ -652,7 +658,7 @@ fn short_time(s: &str) -> &str {
     s.get(11..19).unwrap_or("—")
 }
 
-fn state(state: State) -> (&'static str, Id<NSColor>) {
+pub(crate) fn state(state: State) -> (&'static str, Id<NSColor>) {
     match state {
         State::Running => ("В работе", NSColor::controlAccentColor()),
         State::Complete => ("Завершён", NSColor::systemGreenColor()),
@@ -722,78 +728,6 @@ fn round_hint(r: Round) -> String {
         round_label(r),
         r.count.saturating_sub(1)
     )
-}
-
-impl Runs {
-    pub fn task_summary(&self, d: &Delegate) {
-        let Some(current) = self.current() else {
-            return;
-        };
-        let mut rounds: Vec<_> = self
-            .snapshot
-            .runs
-            .iter()
-            .filter(|r| r.dir.parent() == current.dir.parent() && r.metrics.started_ms.is_some())
-            .collect();
-        rounds.sort_by_key(|r| (r.metrics.started_ms, &r.dir));
-        let mut cost = Bill::default();
-        let mut ms = 0_u64;
-        let mut retries = 0_u64;
-        for r in &rounds {
-            let mut b = r.metrics.bill();
-            if b.tokens == 0 || !r.metrics.finished {
-                b.incomplete = true;
-            }
-            cost.add(b);
-            ms = ms.saturating_add(r.metrics.duration_ms.unwrap_or(0));
-            retries = retries.saturating_add(r.metrics.retries);
-        }
-        let msg = format!(
-            "Раундов {}   ·   Повторных {}   ·   Повторов исполнителей {}\nСуммарное время ревью · {}\n{} ток.   ·   Цена API {}\n\nRevMux не сообщает, вносились ли правки между раундами.",
-            rounds.len(),
-            rounds.len().saturating_sub(1),
-            retries,
-            if ms > 0 {
-                time(ms as f64)
-            } else {
-                "—".into()
-            },
-            tokens(&cost),
-            price(&cost)
-        );
-        let a = alert(d.mtm(), &current.task, &msg);
-        let view = canvas(
-            d.mtm(),
-            rect(0., 0., 492., (rounds.len() as f64 * 32.).min(252.)),
-        );
-        let body = scroll(&view, view.bounds(), rounds.len() as f64 * 32.);
-        let width = body.bounds().size.width;
-        for (i, r) in rounds.iter().enumerate() {
-            let b = r.metrics.bill();
-            let y = i as f64 * 32.;
-            text(
-                &body,
-                rect(0., y + 4., width - 296., 23.),
-                &r.round,
-                13.,
-                r.dir == current.dir,
-            );
-            let note = format!(
-                "{}    ·    {} ток.    ·    {}",
-                r.metrics
-                    .duration_ms
-                    .map(elapsed)
-                    .unwrap_or_else(|| state(r.state).0.into()),
-                tokens(&b),
-                price(&b)
-            );
-            let row = hint(&body, rect(width - 294., y + 5., 291., 21.), &note);
-            row.setAlignment(NSTextAlignment::Right);
-            row.setToolTip(Some(&NSString::from_str(&detail(&b))));
-        }
-        a.setAccessoryView(Some(&view));
-        a.runModal();
-    }
 }
 
 struct Row<'a> {

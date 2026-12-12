@@ -158,7 +158,6 @@ impl History {
         // A previously live directory can remain in the process monitor after cleanup.
         snap.runs.retain(|r| {
             r.state == State::Running
-                || !self.saved.contains_key(&r.dir)
                 || !r
                     .dir
                     .symlink_metadata()

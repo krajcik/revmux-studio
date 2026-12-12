@@ -12,6 +12,10 @@ fn decimal(v: f64, digits: usize) -> String {
 }
 
 pub fn compact(n: f64) -> String {
+    scaled(n, false)
+}
+
+fn scaled(n: f64, lower_bound: bool) -> String {
     let (d, unit) = if n >= 1e9 {
         (1e9, " млрд")
     } else if n >= 1e6 {
@@ -22,19 +26,20 @@ pub fn compact(n: f64) -> String {
         (1., "")
     };
     let n = n / d;
-    format!(
-        "{}{unit}",
-        decimal(
-            n,
-            if n >= 100. {
-                0
-            } else if n >= 10. {
-                1
-            } else {
-                2
-            }
-        )
-    )
+    let digits = if n >= 100. {
+        0
+    } else if n >= 10. {
+        1
+    } else {
+        2
+    };
+    let scale = 10_f64.powi(digits as i32);
+    let value = if lower_bound {
+        (n * scale).floor() / scale
+    } else {
+        n
+    };
+    format!("{}{unit}", decimal(value, digits))
 }
 
 pub fn money(v: f64) -> String {
@@ -51,7 +56,7 @@ pub fn tokens(b: &Bill) -> String {
     format!(
         "{}{}",
         if b.incomplete { "≥ " } else { "" },
-        compact(b.tokens as f64)
+        scaled(b.tokens as f64, b.incomplete)
     )
 }
 
@@ -66,6 +71,10 @@ pub fn price(b: &Bill) -> String {
             format!("≥ {}", money((b.low * 100.).floor() / 100.))
         };
     }
+    priced_range(b)
+}
+
+fn priced_range(b: &Bill) -> String {
     if b.low == b.high || money(b.low) == money(b.high) {
         return money(b.low);
     }
@@ -98,11 +107,7 @@ pub fn detail(b: &Bill) -> String {
         }
     }
     if b.priced > 0 {
-        let cost = if b.low == b.high {
-            money(b.low)
-        } else {
-            format!("{} – {}", money(b.low), money(b.high))
-        };
+        let cost = priced_range(b);
         lines.push(format!("Оценка по тарифам API · {cost}"));
         if b.low != b.high {
             lines.push("Для части токенов известна только сумма. Показаны границы оценки.".into());
@@ -160,6 +165,8 @@ mod tests {
         assert_eq!(tokens(&b), "1 млн");
         b.incomplete = true;
         assert_eq!(price(&b), "≥ $0,15");
+        b.tokens = 200_739_873;
+        assert_eq!(tokens(&b), "≥ 200 млн");
         assert!(detail(&b).contains("Не все шаги"));
         assert_eq!(elapsed(3_661_000), "1:01:01");
         assert_eq!(time(59_790.), "1 мин 00 с");

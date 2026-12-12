@@ -2,7 +2,7 @@ pub(crate) mod data;
 use crate::{
     Action, Delegate,
     display::*,
-    runs::{Runs, project, stage_name},
+    runs::{Runs, project, stage_name, state},
     trend,
     ui::*,
 };
@@ -21,6 +21,7 @@ pub enum Cmd {
     Metric(usize),
     Tab(usize),
     Project(usize),
+    Task(usize),
     Add,
     Help,
 }
@@ -31,6 +32,7 @@ impl Cmd {
             Self::Metric(_) => Self::Metric(n),
             Self::Tab(_) => Self::Tab(n),
             Self::Project(_) => Self::Project(n),
+            Self::Task(_) => Self::Task(n),
             _ => self,
         }
     }
@@ -40,6 +42,8 @@ impl Cmd {
 pub struct Screen {
     scope: Option<PathBuf>,
     roots: Vec<PathBuf>,
+    task: Option<PathBuf>,
+    tasks: Vec<PathBuf>,
     range: usize,
     custom: Option<(f64, f64)>,
     metric: usize,
@@ -76,6 +80,20 @@ fn both(values: &[f64], format: fn(f64) -> String) -> (String, String) {
 impl Screen {
     pub fn open(&mut self, archive: Option<PathBuf>) {
         self.scope = archive;
+        self.task = None;
+        if self.tab == 3 {
+            self.tab = 0;
+        }
+    }
+    pub fn compare(&mut self, run: &revmux_mac::monitor::Run) {
+        self.task = run.dir.parent().map(Path::to_owned);
+        self.scope = self
+            .task
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        self.range = 0;
+        self.tab = 3;
     }
     fn period(&self) -> Option<(i64, i64)> {
         if self.range == 4 {
@@ -136,11 +154,12 @@ impl Screen {
             Cmd::Range(n) => self.range = n,
             Cmd::Metric(n) => self.metric = n,
             Cmd::Tab(n) => self.tab = n,
-            Cmd::Project(i) => {
-                self.scope = i
-                    .checked_sub(1)
-                    .and_then(|idx| self.roots.get(idx))
-                    .cloned()
+            Cmd::Project(i) => self.open(i.checked_sub(1).and_then(|n| self.roots.get(n)).cloned()),
+            Cmd::Task(i) => {
+                self.task = i.checked_sub(1).and_then(|n| self.tasks.get(n)).cloned();
+                if self.task.is_none() && self.tab == 3 {
+                    self.tab = 0;
+                }
             }
             Cmd::Add => {
                 if let Some(dir) =
@@ -148,7 +167,7 @@ impl Screen {
                 {
                     let dir = dir.canonicalize().unwrap_or(dir);
                     runs.add_root(dir.clone());
-                    self.scope = Some(dir);
+                    self.open(Some(dir));
                 }
             }
             Cmd::Help => {
@@ -173,34 +192,62 @@ impl Screen {
                     .into_owned()
             });
         }
-        self.roots = scopes.keys().cloned().collect();
-        let mut labels = vec!["Все архивы".to_string()];
-        for (path, title) in &scopes {
-            if scopes.values().filter(|s| *s == title).count() > 1
-                || title == "Все архивы"
-                || title.is_empty()
+        let mut tasks = BTreeMap::new();
+        for r in &runs.snapshot.runs {
+            if let Some(p) = r.dir.parent()
+                && self.scope.as_deref().is_none_or(|s| p.parent() == Some(s))
             {
-                labels.push(format!("{title} · {}", path.display()));
-            } else {
-                labels.push(title.clone());
+                tasks.entry(p.to_owned()).or_insert_with(|| r.task.clone());
             }
         }
-        let pick = self
-            .scope
-            .as_ref()
-            .and_then(|p| self.roots.iter().position(|r| r == p))
-            .map_or(0, |i| i + 1);
-        let menu = popup(
-            root,
-            rect(w - 371., 14., 251., 31.),
-            &labels,
-            &labels[pick],
-            "Архив для статистики",
-        );
-        if let Some(p) = &self.scope {
-            menu.setToolTip(Some(&NSString::from_str(&p.to_string_lossy())));
+        let width = ((w - 400.) / 2.).min(260.);
+        for (x, entries, list, chosen, title, cmd) in [
+            (
+                w - 126. - width * 2.,
+                scopes,
+                &mut self.roots,
+                &self.scope,
+                "Все архивы",
+                Cmd::Project(0),
+            ),
+            (
+                w - 120. - width,
+                tasks,
+                &mut self.tasks,
+                &self.task,
+                "Все задачи",
+                Cmd::Task(0),
+            ),
+        ] {
+            *list = entries.keys().cloned().collect();
+            let mut labels = vec![title.to_owned()];
+            let mut counts = BTreeMap::new();
+            for v in entries.values() {
+                *counts.entry(v).or_insert(0) += 1;
+            }
+            for (path, name) in &entries {
+                if counts[name] > 1 || name == title || name.is_empty() {
+                    labels.push(format!("{name}  ·  {}", path.display()));
+                } else {
+                    labels.push(name.clone());
+                }
+            }
+            let index = chosen
+                .as_ref()
+                .and_then(|p| list.iter().position(|r| r == p))
+                .map_or(0, |i| i + 1);
+            let menu = popup(
+                root,
+                rect(x, 14., width, 31.),
+                &labels,
+                &labels[index],
+                title,
+            );
+            if let Some(p) = chosen {
+                menu.setToolTip(Some(&NSString::from_str(&p.to_string_lossy())));
+            }
+            d.bind(&menu, Action::Insights(cmd));
         }
-        d.bind(&menu, Action::Insights(Cmd::Project(0)));
         d.icon(
             root,
             rect(w - 113., 13., 38., 31.),
@@ -224,23 +271,10 @@ impl Screen {
         d: &Delegate,
         w: f64,
         h: f64,
-        history: bool,
+        back: &str,
     ) -> Id<NSView> {
-        d.back(
-            root,
-            if history {
-                "История"
-            } else {
-                "Обзор"
-            },
-        );
-        text(
-            root,
-            rect(133., 15., w - 514., 29.),
-            "Статистика",
-            20.,
-            true,
-        );
+        d.back(root, back);
+        text(root, rect(133., 15., 136., 29.), "Статистика", 20., true);
         self.projects(runs, root, d, w);
         let window = self.period();
         segments(
@@ -255,6 +289,7 @@ impl Screen {
             &runs.snapshot.runs,
             &runs.rounds,
             self.scope.as_ref(),
+            self.task.as_ref(),
             window,
             self.metric,
         );
@@ -279,15 +314,20 @@ impl Screen {
         let height = match self.tab {
             1 => 492.,
             2 => 250. + s.lenses.len() as f64 * 44.,
+            3 => 259. + s.comparison.len() as f64 * 41.,
             _ => 503.,
         };
         let pane = scroll(
             root,
             rect(0., top, w, h - top),
-            if s.finished == 0 { 0. } else { height },
+            if s.finished == 0 && !(self.tab == 3 && s.total > 0) {
+                0.
+            } else {
+                height
+            },
         );
         let width = pane.bounds().size.width;
-        if s.finished == 0 {
+        if s.finished == 0 && !(self.tab == 3 && s.total > 0) {
             let y = ((h - top) / 2. - 57.).max(6.);
             let label = text(
                 &pane,
@@ -363,13 +403,18 @@ impl Screen {
             &pane,
             d,
             rect(24., 97., width - 48., 31.),
-            &["Динамика", "Этапы", "Линзы"],
+            if self.task.is_some() {
+                &["Динамика", "Этапы", "Линзы", "Раунды"]
+            } else {
+                &["Динамика", "Этапы", "Линзы"]
+            },
             self.tab,
             Cmd::Tab(0),
         );
         match self.tab {
             1 => phases(&pane, width, &s),
             2 => lenses(&pane, width, &s),
+            3 => comparison(&pane, width, &s, runs),
             _ => self.graph(&pane, d, width, &s, window),
         }
         pane
@@ -444,6 +489,64 @@ impl Screen {
             "Раунды считаются по папке задачи. Наличие правок между ними неизвестно.",
         );
     }
+}
+
+fn comparison(p: &NSView, w: f64, s: &Stats, runs: &Runs) {
+    let Some(first) = s
+        .comparison
+        .first()
+        .and_then(|i| runs.snapshot.runs.get(*i))
+    else {
+        return;
+    };
+    text(p, rect(29., 141., w - 335., 23.), &first.task, 15., true);
+    right(&hint(
+        p,
+        rect(w - 305., 144., 275., 19.),
+        &format!(
+            "Повторных {}   ·   Повторов агента {}",
+            s.repeats, s.retries
+        ),
+    ));
+    hint(p, rect(30., 175., w - 375., 20.), "Раунд");
+    let cols = [
+        (w - 365., 93., "Время"),
+        (w - 264., 90., "Токены"),
+        (w - 170., 140., "Цена API"),
+    ];
+    for (x, width, name) in cols {
+        right(&hint(p, rect(x, 175., width, 19.), name));
+    }
+    for (i, index) in s.comparison.iter().enumerate() {
+        let r = &runs.snapshot.runs[*index];
+        let b = r.metrics.bill();
+        let y = 199. + i as f64 * 41.;
+        fill(p, rect(30., y, w - 60., 1.), &NSColor::separatorColor(), 0.);
+        let (status, color) = state(r.state);
+        fill(p, rect(32., y + 17., 8., 8.), &color, 4.);
+        let name = text(p, rect(48., y + 11., w - 414., 22.), &r.round, 13., true);
+        name.setToolTip(Some(&NSString::from_str(&format!(
+            "{} · {} · {}",
+            r.round, r.profile, status
+        ))));
+        for ((x, width, _), value) in cols.into_iter().zip([
+            r.metrics
+                .duration_ms
+                .map(elapsed)
+                .unwrap_or_else(|| status.into()),
+            tokens(&b),
+            price(&b),
+        ]) {
+            let l = text(p, rect(x, y + 11., width, 21.), &value, 13., false);
+            right(&l);
+            l.setToolTip(Some(&NSString::from_str(&detail(&b))));
+        }
+    }
+    hint(
+        p,
+        rect(29., 211. + s.comparison.len() as f64 * 41., w - 58., 19.),
+        "В итогах только завершённые раунды. RevMux не сообщает, были ли правки.",
+    );
 }
 
 fn phases(p: &NSView, w: f64, s: &Stats) {
@@ -528,9 +631,9 @@ fn phases(p: &NSView, w: f64, s: &Stats) {
 fn lenses(p: &NSView, w: f64, s: &Stats) {
     let mut rows: Vec<_> = s.lenses.iter().collect();
     rows.sort_by(|(a, x), (b, y)| {
-        y.data
-            .confirmed
-            .cmp(&x.data.confirmed)
+        a.starts_with('[')
+            .cmp(&b.starts_with('['))
+            .then_with(|| y.data.confirmed.cmp(&x.data.confirmed))
             .then_with(|| y.data.raised.cmp(&x.data.raised))
             .then_with(|| a.cmp(b))
     });
@@ -549,8 +652,8 @@ fn lenses(p: &NSView, w: f64, s: &Stats) {
     );
     let columns = [
         (w - 450., 67., "Раунды"),
-        (w - 378., 74., "Нашли"),
-        (w - 298., 89., "Подтвердили"),
+        (w - 382., 64., "Нашли"),
+        (w - 315., 113., "Подтв. / проверено"),
         (w - 201., 85., "Отклонили"),
         (w - 109., 75., "Доля"),
     ];
@@ -576,7 +679,11 @@ fn lenses(p: &NSView, w: f64, s: &Stats) {
         for ((x, width, _), value) in columns.into_iter().zip([
             row.count.to_string(),
             a.raised.to_string(),
-            a.confirmed.to_string(),
+            if row.judged() == 0 {
+                "—".into()
+            } else {
+                format!("{} / {}", a.confirmed, row.judged())
+            },
             a.rejected.to_string(),
             share,
         ]) {

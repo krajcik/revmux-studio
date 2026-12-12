@@ -124,6 +124,7 @@ pub(super) struct Stats {
     pub phases: [Stage; 3],
     pub lenses: BTreeMap<String, LensRow>,
     pub series: Vec<(i64, f64)>,
+    pub comparison: Vec<usize>,
 }
 
 impl Stats {
@@ -131,13 +132,16 @@ impl Stats {
         runs: &[Run],
         order: &[Round],
         scope: Option<&PathBuf>,
+        task: Option<&PathBuf>,
         window: Option<(i64, i64)>,
         metric: usize,
     ) -> Self {
         let mut result = Self::default();
         let mut tasks = HashSet::new();
         for (i, r) in runs.iter().enumerate() {
-            if scope.is_some_and(|p| r.dir.parent().and_then(Path::parent) != Some(p)) {
+            if scope.is_some_and(|p| r.dir.parent().and_then(Path::parent) != Some(p))
+                || task.is_some_and(|p| r.dir.parent() != Some(p))
+            {
                 continue;
             }
             let when = r.metrics.started_ms.map(day);
@@ -145,6 +149,9 @@ impl Stats {
                 && !when.is_some_and(|d| (from..=to).contains(&d))
             {
                 continue;
+            }
+            if task.is_some() {
+                result.comparison.push(i);
             }
             result.total += 1;
             result.active += usize::from(r.state == State::Running);
@@ -196,6 +203,9 @@ impl Stats {
                 result.lenses.entry(name.clone()).or_default().absorb(l);
             }
         }
+        result
+            .comparison
+            .sort_by_key(|i| (runs[*i].metrics.started_ms, &runs[*i].dir));
         result.tasks = tasks.len();
         result
     }
@@ -316,7 +326,7 @@ mod tests {
         rows[0].metrics.tokens = Some(200);
         rows[2].state = State::Canceled;
         rows[3].state = State::Unknown;
-        let s = Stats::collect(&rows, &rounds(&rows), None, None, 1);
+        let s = Stats::collect(&rows, &rounds(&rows), None, None, None, 1);
         assert_eq!((s.finished, s.tokens_known, s.series.len()), (2, 1, 1));
         assert!(s.bill.incomplete);
         assert_eq!(s.bill.tokens, 200);
@@ -334,8 +344,11 @@ mod tests {
         assert_eq!(o[0].number, 1);
         assert_eq!(o[1].number, 2);
         assert_eq!(o[2].number, 1);
-        let s = Stats::collect(&rows, &o, None, None, 0);
+        let s = Stats::collect(&rows, &o, None, None, None, 0);
         assert_eq!((s.tasks, s.repeats, s.retries), (2, 1, 4));
+        let one = Stats::collect(&rows, &o, None, Some(&PathBuf::from("/a/tasks/r")), None, 0);
+        assert_eq!(one.comparison, [2, 1]);
+        assert_eq!((one.total, one.duration, one.repeats), (2, 8000, 1));
     }
     #[test]
     fn means_exclude_incomplete_usage_live_and_outside_window() {
@@ -355,6 +368,7 @@ mod tests {
             &rows,
             &o,
             Some(&PathBuf::from("/a")),
+            None,
             Some((day(86400000), day(86400000))),
             1,
         );

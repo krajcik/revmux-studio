@@ -261,8 +261,9 @@ impl Monitor {
                 }
             }
             if warnings.len() == archive_warnings {
-                self.rounds
-                    .retain(|dir, c| c.seen_live || dirs.contains(dir));
+                self.rounds.retain(|dir, c| {
+                    dirs.contains(dir) || c.seen_live && dir.try_exists().unwrap_or(true)
+                });
             }
             self.archive_warnings = warnings[archive_warnings..].to_vec();
         } else {
@@ -927,6 +928,7 @@ mod tests {
             1
         );
         fs::remove_dir_all(&dir).unwrap();
+        monitor.rounds.get_mut(&dir).unwrap().seen_live = true;
         monitor.listed = None;
         assert!(!monitor.scan(&roots).runs.iter().any(|r| r.dir == dir));
     }
