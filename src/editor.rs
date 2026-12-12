@@ -222,6 +222,7 @@ fn menu_value(menu: &NSPopUpButton) -> String {
 impl Assignment {
     fn read(&self) -> Option<Runner> {
         let current = Runner {
+            alias: self.original.alias.clone(),
             executor: selected(&self.executor),
             model: menu_value(&self.model),
             effort: menu_value(&self.effort),
@@ -1408,6 +1409,7 @@ mod tests {
 
     fn runner(executor: &str, model: &str, effort: &str) -> Runner {
         Runner {
+            alias: None,
             executor: executor.into(),
             model: model.into(),
             effort: effort.into(),

@@ -9,6 +9,7 @@ pub struct Target {
 }
 #[derive(Clone, Debug)]
 pub struct Catalog {
+    pub aliases: BTreeMap<String, Runner>,
     pub profiles: Vec<Profile>,
     pub built_in_models: Vec<Runner>,
     pub executors: Vec<String>,
@@ -32,9 +33,11 @@ pub struct Profile {
     pub verify: Option<Runner>,
     pub source: String,
 }
-#[derive(Clone, Debug, PartialEq, Default, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Runner {
+    #[serde(skip)]
+    pub alias: Option<String>,
     pub executor: String,
     pub model: String,
     pub effort: String,
@@ -324,6 +327,7 @@ impl Target {
             }
         }
         Ok(Catalog {
+            aliases: BTreeMap::new(),
             profiles,
             built_in_models,
             executors: strings(&config["vocabulary"]["executors"])?,
