@@ -3,6 +3,7 @@ mod editor;
 use documents::{Cmd, Documents};
 mod journal;
 mod runs;
+pub mod trend;
 mod ui;
 
 use editor::{AliasCmd, Aliases, Editor};
